@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites>
+<testsuite name="minitest" tests="6" failures="2" errors="2" skipped="2" time="0.005741">
+<testcase classname="SkipThenErrorTest" name="test_skip_then_error" file="test/models/sample_test.rb" line="20" time="0.000057" assertions="0"><skipped message="nope "/><error type="Error" message="RuntimeError: teardown boom">RuntimeError: teardown boom
+test/models/sample_test.rb:19:in `teardown&#39;</error></testcase>
+<testcase classname="SampleTest" name="test_errors" file="test/models/sample_test.rb" line="11" time="0.000027" assertions="0"><error type="Error" message="ArgumentError: boom &lt;here&gt;">ArgumentError: boom &lt;here&gt;
+test/models/sample_test.rb:11:in `test_errors&#39;</error></testcase>
+<testcase classname="SampleTest" name="test_passes" file="test/models/sample_test.rb" line="7" time="0.000005" assertions="1"></testcase>
+<testcase classname="SampleTest" name="test_skips" file="test/models/sample_test.rb" line="12" time="0.000005" assertions="0"><skipped message="later"/></testcase>
+<testcase classname="SampleTest" name="test_fails_with_special_chars" file="test/models/sample_test.rb" line="8" time="0.005626" assertions="1"><failure type="Failure" message="--- expected">--- expected
++++ actual
+@@ -1,3 +1,3 @@
+ # encoding: UTF-8
+ #    valid: true
+-&quot;a &lt; b &amp; \&quot;c\&quot; `x`&quot;
++&quot;a &gt; b ]]&gt; \e[31m&quot;
+
+test/models/sample_test.rb:9:in `test_fails_with_special_chars&#39;</failure></testcase>
+<testcase classname="SampleTest" name="test_screenshot" file="test/models/sample_test.rb" line="13" time="0.000022" assertions="1"><failure type="Failure" message="Expected to see Biathlon">Expected to see Biathlon
+test/models/sample_test.rb:15:in `test_screenshot&#39;</failure><system-out>[[ATTACHMENT|tmp/screenshots/failures_test_screenshot.png]]</system-out></testcase>
+</testsuite>
+</testsuites>

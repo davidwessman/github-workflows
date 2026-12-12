@@ -1,0 +1,108 @@
+name: CI results
+description: >
+  Downloads JUnit XML, screenshots, Brakeman and i18n-tasks artifacts from the
+  current workflow run, writes a job summary and creates or updates one pull
+  request comment with the results.
+
+inputs:
+  junit_artifact:
+    description: Name or glob pattern of the artifacts with JUnit XML results.
+    required: false
+    default: ""
+  screenshots_artifact:
+    description: Name or glob pattern of the artifacts with failure screenshots.
+    required: false
+    default: ""
+  brakeman_artifact:
+    description: Name or glob pattern of the artifacts with Brakeman JSON results.
+    required: false
+    default: ""
+  i18n_tasks_artifact:
+    description: Name or glob pattern of the artifacts with i18n-tasks JSON results.
+    required: false
+    default: ""
+  title:
+    description: Comment heading. Calls with different titles get separate comments.
+    required: false
+    default: CI results
+  comment:
+    description: Comment on the pull request. The job summary is always written.
+    required: false
+    default: "true"
+  github_token:
+    description: Token used to read artifacts and write the comment.
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  tests:
+    description: Number of tests in the JUnit results.
+    value: ${{ steps.report.outputs.tests }}
+  passed:
+    description: Number of passed tests.
+    value: ${{ steps.report.outputs.passed }}
+  failed:
+    description: Number of failed tests, errors included.
+    value: ${{ steps.report.outputs.failed }}
+  skipped:
+    description: Number of skipped tests.
+    value: ${{ steps.report.outputs.skipped }}
+
+runs:
+  using: composite
+  steps:
+    - name: Download JUnit results
+      if: inputs.junit_artifact != ''
+      continue-on-error: true
+      uses: actions/download-artifact@v8.0.2
+      with:
+        pattern: ${{ inputs.junit_artifact }}
+        path: ${{ runner.temp }}/ci-results/junit
+
+    - name: Download screenshots
+      if: inputs.screenshots_artifact != ''
+      continue-on-error: true
+      uses: actions/download-artifact@v8.0.2
+      with:
+        pattern: ${{ inputs.screenshots_artifact }}
+        path: ${{ runner.temp }}/ci-results/screenshots
+
+    - name: Download Brakeman results
+      if: inputs.brakeman_artifact != ''
+      continue-on-error: true
+      uses: actions/download-artifact@v8.0.2
+      with:
+        pattern: ${{ inputs.brakeman_artifact }}
+        path: ${{ runner.temp }}/ci-results/brakeman
+
+    - name: Download i18n-tasks results
+      if: inputs.i18n_tasks_artifact != ''
+      continue-on-error: true
+      uses: actions/download-artifact@v8.0.2
+      with:
+        pattern: ${{ inputs.i18n_tasks_artifact }}
+        path: ${{ runner.temp }}/ci-results/i18n-tasks
+
+    - name: Write summary and comment
+      id: report
+      uses: actions/github-script@v9.0.0
+      env:
+        CI_RESULTS_ACTION_PATH: ${{ github.action_path }}
+        CI_RESULTS_ROOT: ${{ runner.temp }}/ci-results
+        CI_RESULTS_TITLE: ${{ inputs.title }}
+        CI_RESULTS_COMMENT: ${{ inputs.comment }}
+        CI_RESULTS_SCREENSHOTS: ${{ inputs.screenshots_artifact }}
+      with:
+        github-token: ${{ inputs.github_token }}
+        script: |
+          const path = require("path");
+          const report = require(path.join(process.env.CI_RESULTS_ACTION_PATH, "report.js"));
+          await report.run({
+            github,
+            context,
+            core,
+            root: process.env.CI_RESULTS_ROOT,
+            title: process.env.CI_RESULTS_TITLE || "CI results",
+            comment: process.env.CI_RESULTS_COMMENT !== "false",
+            screenshotsArtifact: process.env.CI_RESULTS_SCREENSHOTS,
+          });

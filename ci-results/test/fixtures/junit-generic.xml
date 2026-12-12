@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Jest/pytest style report with nested suites and CDATA -->
+<testsuites name="jest tests">
+  <testsuite name="Calendar" tests="3">
+    <testcase classname="Calendar subscription" name="builds a webcal link" time="0.12" file="app/frontend/calendar.test.ts"/>
+    <testcase classname="Calendar subscription" name="builds a Google link" time="1.5" file="app/frontend/calendar.test.ts">
+      <failure message="expected 'a' to equal 'b'" type="AssertionError"><![CDATA[AssertionError: expected 'a' to equal 'b' <with> & stuff
+    at Object.<anonymous> (app/frontend/calendar.test.ts:42:5)]]></failure>
+    </testcase>
+    <testcase classname="Calendar" name="skipped one" time="0"><skipped/></testcase>
+  </testsuite>
+</testsuites>
