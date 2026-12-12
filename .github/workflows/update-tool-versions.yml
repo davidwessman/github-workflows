@@ -239,12 +239,45 @@ jobs:
           printf '%s' "$BODY" >> "$GITHUB_OUTPUT"
           echo "$EOF_MARKER" >> "$GITHUB_OUTPUT"
 
+      - name: Build PR title
+        id: pr_title
+        if: steps.changes.outputs.changed == 'true'
+        env:
+          RUBY_OLD: ${{ steps.update.outputs.ruby_old || steps.mise.outputs.ruby_old || steps.gemfile_lock.outputs.ruby_old }}
+          RUBY_NEW: ${{ steps.update.outputs.ruby_new || steps.mise.outputs.ruby_new || steps.gemfile_lock.outputs.ruby_new }}
+          NODE_OLD: ${{ steps.update.outputs.node_old || steps.mise.outputs.node_old }}
+          NODE_NEW: ${{ steps.update.outputs.node_new || steps.mise.outputs.node_new }}
+          RUBY_LATEST: ${{ steps.ruby.outputs.version }}
+          NODE_LATEST: ${{ steps.nodejs.outputs.version }}
+          DOCKERFILES: ${{ steps.dockerfiles.outputs.changed_files }}
+        run: |
+          PARTS=()
+          if [ -n "$RUBY_NEW" ]; then
+            PARTS+=("Ruby $RUBY_OLD → $RUBY_NEW")
+          elif [ -n "$DOCKERFILES" ] && [ -n "$RUBY_LATEST" ] && grep -qE "FROM ruby:$RUBY_LATEST" $DOCKERFILES 2>/dev/null; then
+            PARTS+=("Ruby to $RUBY_LATEST")
+          fi
+          if [ -n "$NODE_NEW" ]; then
+            PARTS+=("Node.js $NODE_OLD → $NODE_NEW")
+          elif [ -n "$DOCKERFILES" ] && [ -n "$NODE_LATEST" ] && grep -qE "FROM node:$NODE_LATEST" $DOCKERFILES 2>/dev/null; then
+            PARTS+=("Node.js to $NODE_LATEST")
+          fi
+
+          if [ ${#PARTS[@]} -eq 0 ]; then
+            TITLE="chore: update tool versions"
+          elif [ ${#PARTS[@]} -eq 1 ]; then
+            TITLE="chore: update ${PARTS[0]}"
+          else
+            TITLE="chore: update ${PARTS[0]} and ${PARTS[1]}"
+          fi
+          echo "title=$TITLE" >> "$GITHUB_OUTPUT"
+
       - name: Create Pull Request
         if: steps.changes.outputs.changed == 'true'
         uses: peter-evans/create-pull-request@v7
         with:
-          commit-message: "chore: update tool versions"
-          title: "chore: update tool versions"
+          commit-message: ${{ steps.pr_title.outputs.title }}
+          title: ${{ steps.pr_title.outputs.title }}
           body: ${{ steps.pr_body.outputs.body }}
           branch: update-tool-versions
           delete-branch: true
