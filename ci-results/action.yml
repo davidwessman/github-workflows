@@ -91,6 +91,7 @@ runs:
         CI_RESULTS_ROOT: ${{ runner.temp }}/ci-results
         CI_RESULTS_TITLE: ${{ inputs.title }}
         CI_RESULTS_COMMENT: ${{ inputs.comment }}
+        CI_RESULTS_SCREENSHOTS: ${{ inputs.screenshots_artifact }}
       with:
         github-token: ${{ inputs.github_token }}
         script: |
@@ -103,4 +104,5 @@ runs:
             root: process.env.CI_RESULTS_ROOT,
             title: process.env.CI_RESULTS_TITLE || "CI results",
             comment: process.env.CI_RESULTS_COMMENT !== "false",
+            screenshotsArtifact: process.env.CI_RESULTS_SCREENSHOTS,
           });

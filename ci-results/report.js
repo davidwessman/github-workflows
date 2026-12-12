@@ -420,18 +420,20 @@ function readJsonReports(directory, core) {
     });
 }
 
-// Screenshots are downloaded to <root>/<artifact name>/..., so each file can
-// link to the artifact it came from.
-function collectScreenshots(root, artifactUrls) {
+// Screenshots from several artifacts are downloaded to <root>/<artifact name>/...,
+// so each file can link to the artifact it came from. A single matching
+// artifact is extracted straight into <root>, so fall back to the input's name.
+function collectScreenshots(root, artifactUrls, artifactName) {
   return filesIn(root)
     .filter((file) => IMAGE_EXTENSIONS.includes(path.extname(file).toLowerCase()))
     .map((file) => {
-      const artifact = path.relative(root, file).split(path.sep)[0];
+      const parts = path.relative(root, file).split(path.sep);
+      const artifact = parts.length > 1 && artifactUrls[parts[0]] ? parts[0] : artifactName || parts[0];
       return { name: path.basename(file), artifact, url: artifactUrls[artifact] || null };
     });
 }
 
-function buildReport({ root, title, context, artifactUrls = {}, core }) {
+function buildReport({ root, title, context, artifactUrls = {}, screenshotsArtifact, core }) {
   const junitFiles = filesIn(path.join(root, "junit")).filter((file) => file.endsWith(".xml"));
   const results = mergeResults(
     junitFiles.flatMap((file) => {
@@ -444,7 +446,7 @@ function buildReport({ root, title, context, artifactUrls = {}, core }) {
       }
     }),
   );
-  const screenshots = collectScreenshots(path.join(root, "screenshots"), artifactUrls);
+  const screenshots = collectScreenshots(path.join(root, "screenshots"), artifactUrls, screenshotsArtifact);
 
   const tests = junitFiles.length ? testsSection(results, { ...context, screenshots }) : null;
   const extras = [
@@ -484,7 +486,7 @@ async function artifactUrlsFor({ github, context, core }) {
   }
 }
 
-async function run({ github, context, core, root, title, comment }) {
+async function run({ github, context, core, root, title, comment, screenshotsArtifact }) {
   const pullRequest = context.payload.pull_request;
   const { owner, repo } = context.repo;
   const sha = pullRequest?.head?.sha || context.sha;
@@ -496,6 +498,7 @@ async function run({ github, context, core, root, title, comment }) {
     title,
     context: { server: context.serverUrl, repo: `${owner}/${repo}`, sha, runUrl },
     artifactUrls,
+    screenshotsArtifact,
     core,
   });
 

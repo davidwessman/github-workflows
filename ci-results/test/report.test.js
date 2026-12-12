@@ -87,6 +87,15 @@ test("matches Rails failure screenshots by exact name", () => {
   assert.doesNotMatch(body, /failures_test_index_page/);
 });
 
+test("links a screenshot from a single artifact extracted straight into the folder", () => {
+  const root = tempRoot({
+    "junit/j/a.xml": `<testsuite><testcase name="test_x" file="test/system/a_test.rb" line="3"><failure message="no"/></testcase></testsuite>`,
+    "screenshots/failures_test_x.png": "PNG",
+  });
+  const { body } = report.buildReport({ root, title: "CI results", context, artifactUrls: { screenshots: "https://x/9" }, screenshotsArtifact: "screenshots" });
+  assert.match(body, /\[failures_test_x.png\]\(https:\/\/x\/9\)/);
+});
+
 test("formats durations", () => {
   assert.equal(report.formatDuration(0.25), "250 ms");
   assert.equal(report.formatDuration(3.456), "3.46 s");
