@@ -140,11 +140,13 @@ function parseJUnit(xml, source = "") {
   });
 }
 
-// Later results for the same test (for example a retried run) win.
+// Later results for the same test in the same artifact (for example a retried
+// run) win. Each artifact keeps its own results, so a matrix leg that fails
+// is not hidden by another leg that passes.
 function mergeResults(results) {
   const byKey = new Map();
   for (const result of results) {
-    const key = [result.file, result.className, result.name].join("::");
+    const key = [result.artifact, result.file, result.className, result.name].join("::");
     byKey.delete(key);
     byKey.set(key, result);
   }
@@ -182,8 +184,8 @@ function statistics(results) {
 function formatDuration(seconds) {
   if (seconds < 1) return `${Math.round(seconds * 1000)} ms`;
   if (seconds < 60) return `${seconds.toFixed(2)} s`;
-  const minutes = Math.floor(seconds / 60);
-  return `${minutes} min ${Math.round(seconds - minutes * 60)} s`;
+  const rounded = Math.round(seconds);
+  return `${Math.floor(rounded / 60)} min ${rounded % 60} s`;
 }
 
 function inlineCode(text) {
@@ -208,16 +210,18 @@ function details(summary, body) {
   return `<details>\n<summary>${summary}</summary>\n\n${body}\n\n</details>`;
 }
 
-function fileUrl(repo, sha, file, line) {
+function fileUrl(server, repo, sha, file, line) {
   if (!repo || !sha || !file) return null;
   const encoded = file.split("/").map(encodeURIComponent).join("/");
-  return `https://github.com/${repo}/blob/${sha}/${encoded}${line ? `#L${line}` : ""}`;
+  return `${server || "https://github.com"}/${repo}/blob/${sha}/${encoded}${line ? `#L${line}` : ""}`;
 }
 
 // Separates the failure message from the backtrace minitest puts in the body.
 function splitFailure(result) {
   const lines = (result.details || "").split("\n");
-  const isFrame = (line) => /^\s*(?:\[?[\w./-]+:\d+(?::in\b.*|\]?)?|at .+:\d+.*)\s*$/.test(line);
+  const isFrame = (line) =>
+    /^\s*(?:\[?(?:[\w.-]+\/)*[\w-]+(?:\.[\w-]+)+:\d+(?::in\b.*|\]?)?|at .+:\d+.*)\s*$/.test(line) &&
+    !/^\s*(?:localhost|[\d.]+):\d+/.test(line);
   const backtrace = lines.filter(isFrame).map((line) => line.trim());
   const body = lines.filter((line) => !isFrame(line)).join("\n").trim();
   const message = result.message && body.includes(result.message) ? body : [result.message, body].filter(Boolean).join("\n\n");
@@ -231,18 +235,26 @@ function screenshotFor(result, screenshots) {
     const match = screenshots.find((screenshot) => screenshot.name === name);
     if (match) return match;
   }
-  const testName = result.name.replace(/[^\w-]+/g, "_");
-  return screenshots.find((screenshot) => screenshot.name.includes(testName)) || null;
+  // Rails names failure screenshots failures_<test name with non-word runs as "-">.
+  const railsName = `failures_${result.name.replace(/[^A-Za-z0-9_]+/g, "-")}`.slice(0, 225);
+  const candidates = screenshots.filter((screenshot) => path.parse(screenshot.name).name === railsName);
+  return candidates.find((screenshot) => screenshot.artifact === result.artifact) || candidates[0] || null;
 }
 
-function formatFailure(result, { repo, sha, screenshots }) {
-  const url = fileUrl(repo, sha, result.file, result.line);
+function formatFailure(result, { repo, sha, screenshots, server }, compact = false) {
+  const url = fileUrl(server, repo, sha, result.file, result.line);
   const where = result.line ? `line ${result.line}` : result.file || result.className;
   const label = result.status === "error" ? "💥" : "❌";
   const parts = [`${label} ${inlineCode(result.name)}${where ? ` · ${url ? `[${where}](${url})` : where}` : ""}`];
 
   const { message, backtrace } = splitFailure(result);
-  if (message) parts.push(codeBlock(message.split("\n").slice(0, 40).join("\n")));
+  const messageLines = message.split("\n");
+  const shownLines = compact ? 5 : 40;
+  if (message) {
+    const shown = messageLines.slice(0, shownLines);
+    if (messageLines.length > shown.length) shown.push(`… ${messageLines.length - shown.length} more lines`);
+    parts.push(codeBlock(shown.join("\n")));
+  }
 
   const screenshot = screenshotFor(result, screenshots);
   if (screenshot) {
@@ -253,7 +265,7 @@ function formatFailure(result, { repo, sha, screenshots }) {
     );
   }
 
-  if (backtrace.length) {
+  if (backtrace.length && !compact) {
     const shown = backtrace.slice(0, BACKTRACE_LINES);
     if (backtrace.length > shown.length) shown.push(`… ${backtrace.length - shown.length} more lines`);
     parts.push(details("Backtrace", codeBlock(shown.join("\n"))));
@@ -288,11 +300,14 @@ function testsSection(results, context) {
     byFile.set(file, [...(byFile.get(file) || []), result]);
   }
 
-  const failureBlocks = [...byFile.keys()].sort().map((file) => {
-    const url = fileUrl(context.repo, context.sha, byFile.get(file)[0].file);
-    const title = `#### ${url ? `[${file}](${url})` : file}`;
-    return [title, ...byFile.get(file).map((result) => formatFailure(result, context))].join("\n\n");
-  });
+  const blocksFor = (compact) =>
+    [...byFile.keys()].sort().map((file) => {
+      const url = fileUrl(context.server, context.repo, context.sha, byFile.get(file)[0].file);
+      const title = `#### ${url ? `[${file}](${url})` : file}`;
+      return [title, ...byFile.get(file).map((result) => formatFailure(result, context, compact))].join("\n\n");
+    });
+  const failureBlocks = blocksFor(false);
+  const compactFailureBlocks = blocksFor(true);
 
   const stats = statistics(results);
   const table = [
@@ -316,7 +331,7 @@ function testsSection(results, context) {
     results.length ? details(`Slowest ${slowest.length} tests`, slowTable) : null,
   ].filter(Boolean);
 
-  return { failed, blocks, failureBlocks, footer };
+  return { failed, blocks, failureBlocks, compactFailureBlocks, footer };
 }
 
 function brakemanSection(reports) {
@@ -358,7 +373,7 @@ function buildBody({ title, tests, extras, context }) {
   const meta = [];
   if (context.sha) {
     const short = context.sha.slice(0, 7);
-    meta.push(context.repo ? `Commit [${short}](https://github.com/${context.repo}/commit/${context.sha})` : `Commit ${short}`);
+    meta.push(context.repo ? `Commit [${short}](${context.server || "https://github.com"}/${context.repo}/commit/${context.sha})` : `Commit ${short}`);
   }
   if (context.runUrl) meta.push(`[Workflow run](${context.runUrl})`);
   if (meta.length) header.push(meta.join(" · "));
@@ -367,8 +382,15 @@ function buildBody({ title, tests, extras, context }) {
   const assemble = (failureBlocks, note) =>
     [...header, ...(tests ? tests.blocks : []), ...failureBlocks, ...(note ? [note] : []), ...tail].join("\n\n");
 
-  const failureBlocks = tests ? [...tests.failureBlocks] : [];
-  let body = assemble(failureBlocks);
+  let body = assemble(tests ? tests.failureBlocks : []);
+  if (body.length <= COMMENT_LIMIT) return body;
+
+  // Too long: leave out backtraces and shorten messages, then drop files from the end.
+  const failureBlocks = tests ? [...tests.compactFailureBlocks] : [];
+  body = assemble(
+    failureBlocks,
+    "> [!NOTE]\n> The comment got too long, so backtraces are left out and messages are shortened. See the workflow run for all of them.",
+  );
   let dropped = 0;
   while (body.length > COMMENT_LIMIT && failureBlocks.length) {
     failureBlocks.pop();
@@ -378,7 +400,10 @@ function buildBody({ title, tests, extras, context }) {
       `> [!NOTE]\n> The comment got too long, so failures in ${dropped} more ${dropped === 1 ? "file are" : "files are"} left out. See the workflow run for all of them.`,
     );
   }
-  if (body.length > COMMENT_LIMIT) body = `${body.slice(0, COMMENT_LIMIT)}\n\n…`;
+  if (body.length > COMMENT_LIMIT) {
+    body = `${assemble([], "> [!NOTE]\n> The comment got too long, so failures are left out. See the workflow run for all of them.")}`;
+    if (body.length > COMMENT_LIMIT) body = [...header, ...(tests ? tests.blocks : []), "The results are too long for a comment. See the workflow run."].join("\n\n");
+  }
   return body;
 }
 
@@ -411,7 +436,8 @@ function buildReport({ root, title, context, artifactUrls = {}, core }) {
   const results = mergeResults(
     junitFiles.flatMap((file) => {
       try {
-        return parseJUnit(fs.readFileSync(file, "utf8"), file);
+        const artifact = path.relative(path.join(root, "junit"), file).split(path.sep)[0];
+        return parseJUnit(fs.readFileSync(file, "utf8"), file).map((result) => ({ ...result, artifact }));
       } catch (error) {
         core?.warning(`${file} could not be parsed as JUnit XML: ${error.message}`);
         return [];
@@ -449,7 +475,7 @@ async function artifactUrlsFor({ github, context, core }) {
     return Object.fromEntries(
       artifacts.map((artifact) => [
         artifact.name,
-        `https://github.com/${owner}/${repo}/actions/runs/${context.runId}/artifacts/${artifact.id}`,
+        `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}/artifacts/${artifact.id}`,
       ]),
     );
   } catch (error) {
@@ -468,24 +494,29 @@ async function run({ github, context, core, root, title, comment }) {
   const report = buildReport({
     root,
     title,
-    context: { repo: `${owner}/${repo}`, sha, runUrl },
+    context: { server: context.serverUrl, repo: `${owner}/${repo}`, sha, runUrl },
     artifactUrls,
     core,
   });
 
+  let body = report?.body;
   if (!report) {
     core.warning("No configured CI result artifacts were found.");
-    return;
+    body = [
+      markerFor(title),
+      `## ${title}`,
+      `> [!WARNING]\n> No test results were found for commit ${sha.slice(0, 7)}. The tests may not have run: see the [workflow run](${runUrl}).`,
+    ].join("\n\n");
   }
 
-  if (report.counts) {
+  if (report?.counts) {
     core.setOutput("tests", report.counts.tests);
     core.setOutput("passed", report.counts.passed);
     core.setOutput("failed", report.counts.failure + report.counts.error);
     core.setOutput("skipped", report.counts.skipped);
   }
 
-  await core.summary.addRaw(report.body.replace(/^<!--.*-->\n\n/, "")).write();
+  await core.summary.addRaw(body.replace(/^<!--.*-->\n\n/, "")).write();
 
   if (!comment || !pullRequest) return;
 
@@ -503,14 +534,16 @@ async function run({ github, context, core, root, title, comment }) {
       (title === "CI results" ? comments.find((item) => item.body?.startsWith(legacyMarker)) : null);
 
     if (existing) {
-      await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body: report.body });
+      await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
       core.info(`Updated ${existing.html_url}`);
+    } else if (!report) {
+      // Nothing to replace, and an empty report on a new comment is just noise.
     } else {
       const { data } = await github.rest.issues.createComment({
         owner,
         repo,
         issue_number: pullRequest.number,
-        body: report.body,
+        body,
       });
       core.info(`Created ${data.html_url}`);
     }
@@ -525,6 +558,7 @@ module.exports = {
   buildReport,
   countResults,
   decodeEntities,
+  formatDuration,
   kindFor,
   markerFor,
   mergeResults,
