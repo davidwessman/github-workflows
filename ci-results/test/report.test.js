@@ -163,12 +163,13 @@ test("titles get their own marker", () => {
   assert.equal(report.markerFor("a -- b"), "<!-- ci-results-comment: a - b -->");
 });
 
-function fakeGitHub(comments) {
+function fakeGitHub(comments, headSha = "0123456789abcdef") {
   const calls = [];
   const github = {
     paginate: async (method) => (method === "listArtifacts" ? [{ name: "screenshots", id: 9 }] : comments),
     rest: {
       actions: { listWorkflowRunArtifacts: "listArtifacts" },
+      pulls: { get: async () => ({ data: { head: { sha: headSha } } }) },
       issues: {
         listComments: "listComments",
         updateComment: async (args) => calls.push(["update", args]),
@@ -212,4 +213,11 @@ test("run marks an earlier comment stale when no results were found", async () =
   const none = fakeGitHub([]);
   await report.run({ github: none.github, context: none.actionContext, core: none.core, root: tempRoot({}), title: "CI results", comment: true });
   assert.deepEqual(none.calls, []);
+});
+
+test("run leaves the comment alone when the pull request has a newer commit", async () => {
+  const root = tempRoot({ "junit/x/a.xml": '<testsuite><testcase name="a"/></testsuite>' });
+  const old = fakeGitHub([{ id: 3, body: report.markerFor("CI results") }], "fedcba9876543210");
+  await report.run({ github: old.github, context: old.actionContext, core: old.core, root, title: "CI results", comment: true });
+  assert.deepEqual(old.calls, []);
 });

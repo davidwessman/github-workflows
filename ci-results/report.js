@@ -523,6 +523,13 @@ async function run({ github, context, core, root, title, comment }) {
   const marker = markerFor(title);
   const legacyMarker = "<!-- ci-results-comment -->";
   try {
+    // An older run that finishes after a newer push must not overwrite the newer results.
+    const { data: current } = await github.rest.pulls.get({ owner, repo, pull_number: pullRequest.number });
+    if (current.head.sha !== sha) {
+      core.info(`Not commenting: the pull request has moved on from ${sha.slice(0, 7)} to ${current.head.sha.slice(0, 7)}.`);
+      return;
+    }
+
     const comments = await github.paginate(github.rest.issues.listComments, {
       owner,
       repo,
