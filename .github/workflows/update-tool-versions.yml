@@ -130,11 +130,20 @@ jobs:
           while IFS= read -r -d '' file; do
             BEFORE=$(md5sum "$file")
 
+            # `FROM ruby:x.y.z` keeps variant suffixes such as -slim. `ARG RUBY_VERSION=x.y.z`
+            # (the Rails Dockerfile template) only matches a plain version, so a pinned
+            # preview such as 4.1.0-preview2 is left alone instead of becoming x.y.z-preview2.
             if [ -n "$RUBY_VERSION" ]; then
-              sed -i -E "s|(FROM ruby:)[0-9]+\.[0-9]+\.[0-9]+|\1$RUBY_VERSION|g" "$file"
+              sed -i -E \
+                -e "s|(FROM ruby:)[0-9]+\.[0-9]+\.[0-9]+|\1$RUBY_VERSION|g" \
+                -e "s/^(ARG[[:space:]]+RUBY_VERSION=)[0-9]+\.[0-9]+\.[0-9]+([[:space:]]*)$/\1$RUBY_VERSION\2/" \
+                "$file"
             fi
             if [ -n "$NODE_VERSION" ]; then
-              sed -i -E "s|(FROM node:)[0-9]+\.[0-9]+\.[0-9]+|\1$NODE_VERSION|g" "$file"
+              sed -i -E \
+                -e "s|(FROM node:)[0-9]+\.[0-9]+\.[0-9]+|\1$NODE_VERSION|g" \
+                -e "s/^(ARG[[:space:]]+NODE_VERSION=)[0-9]+\.[0-9]+\.[0-9]+([[:space:]]*)$/\1$NODE_VERSION\2/" \
+                "$file"
             fi
 
             AFTER=$(md5sum "$file")
@@ -254,12 +263,12 @@ jobs:
           PARTS=()
           if [ -n "$RUBY_NEW" ]; then
             PARTS+=("Ruby $RUBY_OLD → $RUBY_NEW")
-          elif [ -n "$DOCKERFILES" ] && [ -n "$RUBY_LATEST" ] && grep -qE "FROM ruby:$RUBY_LATEST" $DOCKERFILES 2>/dev/null; then
+          elif [ -n "$DOCKERFILES" ] && [ -n "$RUBY_LATEST" ] && grep -qE "FROM ruby:$RUBY_LATEST|^ARG[[:space:]]+RUBY_VERSION=$RUBY_LATEST" $DOCKERFILES 2>/dev/null; then
             PARTS+=("Ruby to $RUBY_LATEST")
           fi
           if [ -n "$NODE_NEW" ]; then
             PARTS+=("Node.js $NODE_OLD → $NODE_NEW")
-          elif [ -n "$DOCKERFILES" ] && [ -n "$NODE_LATEST" ] && grep -qE "FROM node:$NODE_LATEST" $DOCKERFILES 2>/dev/null; then
+          elif [ -n "$DOCKERFILES" ] && [ -n "$NODE_LATEST" ] && grep -qE "FROM node:$NODE_LATEST|^ARG[[:space:]]+NODE_VERSION=$NODE_LATEST" $DOCKERFILES 2>/dev/null; then
             PARTS+=("Node.js to $NODE_LATEST")
           fi
 

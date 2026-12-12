@@ -12,7 +12,7 @@ then opens a pull request with the changes.
 Supported files:
 - **`.tool-versions`** (asdf/mise) — `ruby x.y.z` / `nodejs x.y.z` / `node x.y.z`
 - **`mise.toml`** — `ruby = "x.y.z"` / `node = "x.y.z"` under `[tools]`
-- **`Dockerfile*`** (all, recursive) — `FROM ruby:x.y.z` / `FROM node:x.y.z`; variant suffixes like `-alpine` are preserved
+- **`Dockerfile*`** (all, recursive) — `FROM ruby:x.y.z` / `FROM node:x.y.z` (variant suffixes like `-alpine` are preserved) and `ARG RUBY_VERSION=x.y.z` / `ARG NODE_VERSION=x.y.z`, as in the Rails Dockerfile template (only a plain `x.y.z`, so a pinned preview is left alone)
 
 **Usage** — add this to `.github/workflows/update-tool-versions.yml` in each consuming repo:
 
@@ -38,7 +38,7 @@ jobs:
 | ------------ | ------- | ------- | ------------------------------------ |
 | `ruby`       | boolean | `true`  | Update Ruby to latest stable         |
 | `nodejs`     | boolean | `true`  | Update Node.js to latest LTS         |
-| `dockerfile` | boolean | `true`  | Update `FROM ruby:x.y.z` / `FROM node:x.y.z` in all `Dockerfile*` files |
+| `dockerfile` | boolean | `true`  | Update `FROM ruby:x.y.z` / `FROM node:x.y.z` and `ARG RUBY_VERSION=` / `ARG NODE_VERSION=` in all `Dockerfile*` files |
 
 The workflow supports both `nodejs` and `node` as tool names in `.tool-versions`.
 Dockerfile image tags with variant suffixes (e.g. `-alpine`, `-slim`) are preserved;
