@@ -224,9 +224,36 @@ test("run marks an earlier comment stale when no results were found", async () =
   assert.deepEqual(none.calls, []);
 });
 
-test("run leaves the comment alone when the pull request has a newer commit", async () => {
-  const root = tempRoot({ "junit/x/a.xml": '<testsuite><testcase name="a"/></testsuite>' });
-  const old = fakeGitHub([{ id: 3, body: report.markerFor("CI results") }], "fedcba9876543210");
-  await report.run({ github: old.github, context: old.actionContext, core: old.core, root, title: "CI results", comment: true });
+const newSha = "f".repeat(40);
+const oldRoot = () => tempRoot({ "junit/x/a.xml": '<testsuite><testcase name="a"/></testsuite>' });
+
+test("run leaves the comment alone when it already shows a newer commit", async () => {
+  const body = `${report.markerFor("CI results")}\n\n## CI results\n\nCommit [fffffff](https://github.com/davidwessman/skidor/commit/${newSha})`;
+  const old = fakeGitHub([{ id: 3, body }], newSha);
+  await report.run({ github: old.github, context: old.actionContext, core: old.core, root: oldRoot(), title: "CI results", comment: true });
   assert.deepEqual(old.calls, []);
+});
+
+test("run updates with a note when the newer commit has no results yet", async () => {
+  const body = `${report.markerFor("CI results")}\n\n## CI results\n\nCommit [aaaaaaa](https://github.com/davidwessman/skidor/commit/${"a".repeat(40)})`;
+  const old = fakeGitHub([{ id: 3, body }], newSha);
+  await report.run({ github: old.github, context: old.actionContext, core: old.core, root: oldRoot(), title: "CI results", comment: true });
+  assert.equal(old.calls[0][0], "update");
+  assert.match(old.calls[0][1].body, /^<!--[^\n]*-->\n\n## CI results\n\n> \[!NOTE\]\n> These results are for 0123456\. The pull request has moved on to fffffff/);
+});
+
+test("run still comments when the pull request lookup fails", async () => {
+  const failing = fakeGitHub([]);
+  failing.github.rest.pulls.get = async () => {
+    throw new Error("Resource not accessible");
+  };
+  await report.run({ github: failing.github, context: failing.actionContext, core: failing.core, root: oldRoot(), title: "CI results", comment: true });
+  assert.equal(failing.calls[0][0], "create");
+});
+
+test("resolves a glob to the one artifact it matches", () => {
+  const urls = { "screenshots-3.4": "u1", "junit-3.4": "u2" };
+  assert.equal(report.resolveArtifactName("screenshots-*", urls), "screenshots-3.4");
+  assert.equal(report.resolveArtifactName("*-3.4", urls), "*-3.4");
+  assert.equal(report.resolveArtifactName("screenshots", urls), "screenshots");
 });

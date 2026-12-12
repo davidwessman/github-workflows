@@ -420,6 +420,17 @@ function readJsonReports(directory, core) {
     });
 }
 
+// Turns an input that may be a glob ("screenshots-*") into the one artifact it
+// matches in this run, so a single matched artifact can still be linked.
+function resolveArtifactName(pattern, artifactUrls) {
+  if (!pattern || artifactUrls[pattern] || !/[*?[]/.test(pattern)) return pattern;
+  const regex = new RegExp(
+    `^${pattern.replace(/[.+^${}()|\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".")}$`,
+  );
+  const matches = Object.keys(artifactUrls).filter((name) => regex.test(name));
+  return matches.length === 1 ? matches[0] : pattern;
+}
+
 // Screenshots from several artifacts are downloaded to <root>/<artifact name>/...,
 // so each file can link to the artifact it came from. A single matching
 // artifact is extracted straight into <root>, so fall back to the input's name.
@@ -428,7 +439,7 @@ function collectScreenshots(root, artifactUrls, artifactName) {
     .filter((file) => IMAGE_EXTENSIONS.includes(path.extname(file).toLowerCase()))
     .map((file) => {
       const parts = path.relative(root, file).split(path.sep);
-      const artifact = parts.length > 1 && artifactUrls[parts[0]] ? parts[0] : artifactName || parts[0];
+      const artifact = parts.length > 1 && artifactUrls[parts[0]] ? parts[0] : resolveArtifactName(artifactName, artifactUrls) || parts[0];
       return { name: path.basename(file), artifact, url: artifactUrls[artifact] || null };
     });
 }
@@ -525,14 +536,18 @@ async function run({ github, context, core, root, title, comment, screenshotsArt
 
   const marker = markerFor(title);
   const legacyMarker = "<!-- ci-results-comment -->";
+  // Look up the pull request's current head, so an older run that finishes
+  // after a newer push does not overwrite the newer results. If the lookup
+  // fails, comment anyway rather than drop the results.
+  let headSha = sha;
   try {
-    // An older run that finishes after a newer push must not overwrite the newer results.
     const { data: current } = await github.rest.pulls.get({ owner, repo, pull_number: pullRequest.number });
-    if (current.head.sha !== sha) {
-      core.info(`Not commenting: the pull request has moved on from ${sha.slice(0, 7)} to ${current.head.sha.slice(0, 7)}.`);
-      return;
-    }
+    headSha = current.head.sha;
+  } catch (error) {
+    core.warning(`Could not look up the pull request's head commit (${error.message}). Commenting anyway.`);
+  }
 
+  try {
     const comments = await github.paginate(github.rest.issues.listComments, {
       owner,
       repo,
@@ -542,6 +557,18 @@ async function run({ github, context, core, root, title, comment, screenshotsArt
     const existing =
       comments.find((item) => item.body?.startsWith(marker)) ||
       (title === "CI results" ? comments.find((item) => item.body?.startsWith(legacyMarker)) : null);
+
+    if (headSha !== sha) {
+      const shownSha = existing?.body?.match(/\/commit\/([0-9a-f]{40})\)/)?.[1];
+      if (shownSha === headSha) {
+        core.info(`Not commenting: the comment already shows results for ${headSha.slice(0, 7)}, newer than ${sha.slice(0, 7)}.`);
+        return;
+      }
+      // The newer commit has no results yet (still running, skipped or cancelled),
+      // so these are the newest results there are. Say they are for an older commit.
+      const note = `> [!NOTE]\n> These results are for ${sha.slice(0, 7)}. The pull request has moved on to ${headSha.slice(0, 7)}, which has no results yet.`;
+      body = body.replace(/^(<!--[^\n]*-->\n\n## [^\n]*\n\n)/, (heading) => `${heading}${note}\n\n`);
+    }
 
     if (existing) {
       await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
@@ -575,5 +602,6 @@ module.exports = {
   parseJUnit,
   parseXml,
   run,
+  resolveArtifactName,
   splitFailure,
 };
