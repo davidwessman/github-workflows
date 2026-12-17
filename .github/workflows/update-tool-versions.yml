@@ -71,9 +71,17 @@ jobs:
           RUBY_VERSION="${{ steps.ruby.outputs.version }}"
           NODE_VERSION="${{ steps.nodejs.outputs.version }}"
 
+          # Succeeds only when $1 is a plain x.y.z older than $2, so a pinned
+          # preview or release candidate (4.1.0-preview2) is never moved back to
+          # the latest stable release, and nothing is ever downgraded.
+          is_upgrade() {
+            [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && [ "$1" != "$2" ] &&
+              [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -1)" = "$1" ]
+          }
+
           if [ -n "$RUBY_VERSION" ] && grep -qE '^ruby ' .tool-versions; then
             CURRENT=$(grep -E '^ruby ' .tool-versions | awk '{print $2}')
-            if [ "$CURRENT" != "$RUBY_VERSION" ]; then
+            if is_upgrade "$CURRENT" "$RUBY_VERSION"; then
               sed -i "s/^ruby .*/ruby $RUBY_VERSION/" .tool-versions
               echo "ruby_old=$CURRENT" >> "$GITHUB_OUTPUT"
               echo "ruby_new=$RUBY_VERSION" >> "$GITHUB_OUTPUT"
@@ -83,7 +91,7 @@ jobs:
           if [ -n "$NODE_VERSION" ] && grep -qE '^node(js)? ' .tool-versions; then
             CURRENT=$(grep -E '^node(js)? ' .tool-versions | awk '{print $2}')
             TOOL_NAME=$(grep -oE '^node(js)?' .tool-versions)
-            if [ "$CURRENT" != "$NODE_VERSION" ]; then
+            if is_upgrade "$CURRENT" "$NODE_VERSION"; then
               sed -i "s/^$TOOL_NAME .*/$TOOL_NAME $NODE_VERSION/" .tool-versions
               echo "node_old=$CURRENT" >> "$GITHUB_OUTPUT"
               echo "node_new=$NODE_VERSION" >> "$GITHUB_OUTPUT"
@@ -101,9 +109,17 @@ jobs:
           RUBY_VERSION="${{ steps.ruby.outputs.version }}"
           NODE_VERSION="${{ steps.nodejs.outputs.version }}"
 
+          # Succeeds only when $1 is a plain x.y.z older than $2, so a pinned
+          # preview or release candidate (4.1.0-preview2) is never moved back to
+          # the latest stable release, and nothing is ever downgraded.
+          is_upgrade() {
+            [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && [ "$1" != "$2" ] &&
+              [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -1)" = "$1" ]
+          }
+
           if [ -n "$RUBY_VERSION" ] && grep -qE '^ruby\s*=' mise.toml; then
             CURRENT=$(grep -E '^ruby\s*=' mise.toml | grep -oE '"[^"]+"' | tr -d '"')
-            if [ "$CURRENT" != "$RUBY_VERSION" ]; then
+            if is_upgrade "$CURRENT" "$RUBY_VERSION"; then
               sed -i -E "s/^(ruby[[:space:]]*=[[:space:]]*\")[^\"]*/\1$RUBY_VERSION/" mise.toml
               echo "ruby_old=$CURRENT" >> "$GITHUB_OUTPUT"
               echo "ruby_new=$RUBY_VERSION" >> "$GITHUB_OUTPUT"
@@ -112,7 +128,7 @@ jobs:
 
           if [ -n "$NODE_VERSION" ] && grep -qE '^node(js)?\s*=' mise.toml; then
             CURRENT=$(grep -E '^node(js)?\s*=' mise.toml | grep -oE '"[^"]+"' | tr -d '"')
-            if [ "$CURRENT" != "$NODE_VERSION" ]; then
+            if is_upgrade "$CURRENT" "$NODE_VERSION"; then
               sed -i -E "s/^(node(js)?[[:space:]]*=[[:space:]]*\")[^\"]*/\1$NODE_VERSION/" mise.toml
               echo "node_old=$CURRENT" >> "$GITHUB_OUTPUT"
               echo "node_new=$NODE_VERSION" >> "$GITHUB_OUTPUT"
@@ -127,23 +143,30 @@ jobs:
           NODE_VERSION="${{ steps.nodejs.outputs.version }}"
           CHANGED_FILES=""
 
+          # bump_dockerfile FILE IMAGE ARG LATEST rewrites `FROM IMAGE:x.y.z` (keeping
+          # variant suffixes such as -slim) and `ARG ARG=x.y.z` (the Rails Dockerfile
+          # template) to LATEST, but only where x.y.z is older than LATEST and is not
+          # a preview or release candidate such as 4.1.0-preview2.
+          bump_dockerfile() {
+            IMAGE="$2" ARG="$3" LATEST="$4" perl -pi -e '
+              BEGIN {
+                sub older { my @a = split /\./, $_[0]; my @b = split /\./, $_[1];
+                  for my $i (0 .. 2) { return $a[$i] < $b[$i] if $a[$i] != $b[$i] } 0 }
+              }
+              my ($img, $arg, $new) = @ENV{qw(IMAGE ARG LATEST)};
+              s{(FROM\s+\Q$img\E:)(\d+\.\d+\.\d+)(?![\d.]|-(?:preview|rc))}{older($2, $new) ? "$1$new" : "$1$2"}ge;
+              s{^(ARG\s+\Q$arg\E=)(\d+\.\d+\.\d+)(\s*)$}{older($2, $new) ? "$1$new$3" : "$1$2$3"}e;
+            ' "$1"
+          }
+
           while IFS= read -r -d '' file; do
             BEFORE=$(md5sum "$file")
 
-            # `FROM ruby:x.y.z` keeps variant suffixes such as -slim. `ARG RUBY_VERSION=x.y.z`
-            # (the Rails Dockerfile template) only matches a plain version, so a pinned
-            # preview such as 4.1.0-preview2 is left alone instead of becoming x.y.z-preview2.
             if [ -n "$RUBY_VERSION" ]; then
-              sed -i -E \
-                -e "s|(FROM ruby:)[0-9]+\.[0-9]+\.[0-9]+|\1$RUBY_VERSION|g" \
-                -e "s/^(ARG[[:space:]]+RUBY_VERSION=)[0-9]+\.[0-9]+\.[0-9]+([[:space:]]*)$/\1$RUBY_VERSION\2/" \
-                "$file"
+              bump_dockerfile "$file" ruby RUBY_VERSION "$RUBY_VERSION"
             fi
             if [ -n "$NODE_VERSION" ]; then
-              sed -i -E \
-                -e "s|(FROM node:)[0-9]+\.[0-9]+\.[0-9]+|\1$NODE_VERSION|g" \
-                -e "s/^(ARG[[:space:]]+NODE_VERSION=)[0-9]+\.[0-9]+\.[0-9]+([[:space:]]*)$/\1$NODE_VERSION\2/" \
-                "$file"
+              bump_dockerfile "$file" node NODE_VERSION "$NODE_VERSION"
             fi
 
             AFTER=$(md5sum "$file")
@@ -174,10 +197,14 @@ jobs:
           fi
 
           RUBY_VERSION="${{ steps.ruby.outputs.version }}"
-          CURRENT=$(grep -A1 "^RUBY VERSION" Gemfile.lock | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || echo "")
+          # e.g. `ruby 4.0.10`, `ruby 3.3.4p94` or `ruby 4.1.0.preview2`; drop a patchlevel.
+          CURRENT=$(grep -A1 "^RUBY VERSION" Gemfile.lock | awk 'NR == 2 { print $2 }' | sed -E 's/p[0-9]+$//')
 
-          if [ -z "$CURRENT" ] || [ "$CURRENT" = "$RUBY_VERSION" ]; then
-            echo "Gemfile.lock Ruby version is already up to date"
+          # Only a plain x.y.z older than the latest is updated: a preview is kept,
+          # and nothing is downgraded.
+          if ! [[ "$CURRENT" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || [ "$CURRENT" = "$RUBY_VERSION" ] ||
+            [ "$(printf '%s\n%s\n' "$CURRENT" "$RUBY_VERSION" | sort -V | head -1)" != "$CURRENT" ]; then
+            echo "Gemfile.lock Ruby version ($CURRENT) is up to date or pinned, skipping"
             exit 0
           fi
 
