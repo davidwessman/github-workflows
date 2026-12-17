@@ -32,12 +32,12 @@ jobs:
       RUDOLF_APP_ID: ${{ secrets.RUDOLF_APP_ID }}
       RUDOLF_PRIVATE_KEY: ${{ secrets.RUDOLF_PRIVATE_KEY }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
 
       - name: Create Rudolf token
         id: rudolf
         if: env.RUDOLF_APP_ID != '' && env.RUDOLF_PRIVATE_KEY != ''
-        uses: actions/create-github-app-token@v2
+        uses: actions/create-github-app-token@v3.4.0
         with:
           app-id: ${{ secrets.RUDOLF_APP_ID }}
           private-key: ${{ secrets.RUDOLF_PRIVATE_KEY }}
@@ -283,7 +283,7 @@ jobs:
 
       - name: Create Pull Request
         if: steps.changes.outputs.changed == 'true'
-        uses: peter-evans/create-pull-request@v7
+        uses: peter-evans/create-pull-request@v8.1.4
         with:
           commit-message: ${{ steps.pr_title.outputs.title }}
           title: ${{ steps.pr_title.outputs.title }}
