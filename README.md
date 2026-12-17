@@ -12,7 +12,9 @@ then opens a pull request with the changes.
 Supported files:
 - **`.tool-versions`** (asdf/mise) — `ruby x.y.z` / `nodejs x.y.z` / `node x.y.z`
 - **`mise.toml`** — `ruby = "x.y.z"` / `node = "x.y.z"` under `[tools]`
-- **`Dockerfile*`** (all, recursive) — `FROM ruby:x.y.z` / `FROM node:x.y.z` (variant suffixes like `-alpine` are preserved) and `ARG RUBY_VERSION=x.y.z` / `ARG NODE_VERSION=x.y.z`, as in the Rails Dockerfile template (only a plain `x.y.z`, so a pinned preview is left alone)
+- **`Dockerfile*`** (all, recursive) — `FROM ruby:x.y.z` / `FROM node:x.y.z` (variant suffixes like `-alpine` are preserved) and `ARG RUBY_VERSION=x.y.z` / `ARG NODE_VERSION=x.y.z`, as in the Rails Dockerfile template
+
+A version is only ever moved forward: a pinned preview or release candidate (e.g. `ruby 4.1.0-preview2`, `ruby 4.1.0.preview2` in `Gemfile.lock`) is left alone, and so is a version newer than the one endoflife.date reports.
 
 **Usage** — add this to `.github/workflows/update-tool-versions.yml` in each consuming repo:
 
