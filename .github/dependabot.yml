@@ -1,0 +1,14 @@
+version: 2
+updates:
+  # Keeps the actions used by the shared workflows (and the ci-results
+  # composite action) current, so every repo that calls them gets the update.
+  - package-ecosystem: "github-actions"
+    directories:
+      - "/"
+      - "/ci-results"
+    schedule:
+      interval: "weekly"
+    groups:
+      github-actions:
+        patterns:
+          - "*"
