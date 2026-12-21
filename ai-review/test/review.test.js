@@ -244,7 +244,7 @@ test("a later review runs one pass", async () => {
     calls++;
     return { output: { summary: "s", needs_human: false, needs_human_reason: "", findings: [finding({ title: `Bug ${calls}` })] }, cost_usd: 0.25 };
   };
-  const options = { packageText: "pkg", schema: {}, cwd: os.tmpdir(), env: { ANTHROPIC_API_KEY: "k" }, local: false, policy, promptsDir: path.join(__dirname, "..", "prompts"), runner };
+  const options = { packageText: "pkg", schema: {}, cwd: os.tmpdir(), env: { ANTHROPIC_API_KEY: "k" }, local: false, policy, promptsDir: path.join(__dirname, "..", "prompts"), exists: () => true, runner };
   const step = { name: "correctness", harness: "claude", model: "m", passes: 3 };
 
   const first = await review.runStep(step, { ...options, firstReview: true });
@@ -263,7 +263,7 @@ test("a failing step is reported, not thrown", async () => {
   };
   const result = await review.runStep(
     { name: "intent", harness: "claude", model: "m" },
-    { packageText: "", schema: {}, cwd: os.tmpdir(), env: { ANTHROPIC_API_KEY: "k" }, local: false, policy, firstReview: true, promptsDir: path.join(__dirname, "..", "prompts"), runner },
+    { packageText: "", schema: {}, cwd: os.tmpdir(), env: { ANTHROPIC_API_KEY: "k" }, local: false, policy, firstReview: true, promptsDir: path.join(__dirname, "..", "prompts"), exists: () => true, runner },
   );
   assert.equal(result.error, "rate limited");
 });
@@ -358,7 +358,7 @@ test("a later pass that fails keeps the findings of earlier passes", async () =>
   };
   const result = await review.runStep(
     { name: "correctness", harness: "claude", model: "m", passes: 3 },
-    { packageText: "", schema: {}, cwd: os.tmpdir(), env: { ANTHROPIC_API_KEY: "k" }, local: true, policy, firstReview: true, promptsDir: path.join(__dirname, "..", "prompts"), runner },
+    { packageText: "", schema: {}, cwd: os.tmpdir(), env: { ANTHROPIC_API_KEY: "k" }, local: true, policy, firstReview: true, promptsDir: path.join(__dirname, "..", "prompts"), exists: () => true, runner },
   );
   assert.equal(result.error, "rate limited");
   assert.equal(result.output.findings.length, 1);
@@ -369,7 +369,7 @@ test("a later pass that fails keeps the findings of earlier passes", async () =>
 test("a step without a prompt fails alone", async () => {
   const result = await review.runStep(
     { name: "security", harness: "claude", model: "m" },
-    { packageText: "", schema: {}, cwd: os.tmpdir(), env: {}, local: true, policy, firstReview: true, promptsDir: path.join(__dirname, "..", "prompts"), runner: async () => ({}) },
+    { packageText: "", schema: {}, cwd: os.tmpdir(), env: {}, local: true, policy, firstReview: true, promptsDir: path.join(__dirname, "..", "prompts"), exists: () => true, runner: async () => ({}) },
   );
   assert.match(result.error, /No prompt for step "security"/);
 });

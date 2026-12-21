@@ -537,8 +537,8 @@ async function runHarness(choice, { prompt, schema, cwd, timeoutMs, env: fullEnv
   throw new Error(`Unknown harness "${choice.harness}".`);
 }
 
-async function runStep(step, { packageText, schema, cwd, env, local, policy, firstReview, promptsDir, configRef, runner = runHarness, now = Date.now }) {
-  const choice = pickHarness(step, { env, local });
+async function runStep(step, { packageText, schema, cwd, env, local, policy, firstReview, promptsDir, configRef, runner = runHarness, now = Date.now, exists = commandExists }) {
+  const choice = pickHarness(step, { env, local, exists });
   const label = { name: step.name };
   if (!choice) {
     return { ...label, skipped: `No credentials for ${[step.harness, ...(step.fallback || []).map((f) => f.harness)].join(" or ")}.` };
