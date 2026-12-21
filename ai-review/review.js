@@ -82,7 +82,24 @@ const DEFAULT_POLICY = {
 const CHAT_PRESETS = {
   mistral: { base_url: "https://api.mistral.ai/v1", api_key_env: "MISTRAL_API_KEY", model: "mistral-large-4-0" },
 };
+// List prices in USD per million tokens, for harnesses whose API reports
+// tokens but not cost. From https://docs.mistral.ai/inference/pricing
+// (December 2026). A step or fallback can set its own
+// `"price": { "input": 0.7, "output": 2.1 }` instead.
+const MODEL_PRICES = {
+  "mistral-large-4-0": { input: 0.7, output: 2.1 },
+};
 const FILE_CONTEXT_LIMIT = 150000; // Characters of changed files sent to chat harnesses.
+
+function priceFor(choice, model) {
+  const price = choice.price || MODEL_PRICES[model];
+  return price && Number.isFinite(price.input) && Number.isFinite(price.output) ? price : null;
+}
+
+function costFromTokens(tokens, price) {
+  if (!tokens || !price) return null;
+  return ((tokens.input || 0) * price.input + (tokens.output || 0) * price.output) / 1e6;
+}
 
 function chatConfig(choice) {
   if (choice.harness === "chat") return choice;
@@ -519,10 +536,11 @@ async function runChat(chat, { prompt, schema, timeoutMs, env, fetchImpl = fetch
   if (!response.ok) throw new Error(`${chat.harness} API answered ${response.status}: ${text.slice(0, 300)}`);
   const body = JSON.parse(text);
   const content = body.choices?.[0]?.message?.content;
+  const tokens = body.usage ? { input: body.usage.prompt_tokens || 0, output: body.usage.completion_tokens || 0 } : null;
   return {
     output: extractJson(Array.isArray(content) ? content.map((part) => part.text || "").join("") : content),
-    cost_usd: null,
-    tokens: body.usage ? { input: body.usage.prompt_tokens, output: body.usage.completion_tokens } : null,
+    cost_usd: costFromTokens(tokens, priceFor(chat, chat.model)),
+    tokens,
   };
 }
 
@@ -551,9 +569,16 @@ async function runHarness(choice, { prompt, schema, cwd, timeoutMs, env: fullEnv
       throw new Error(`claude exited with ${result.code}: ${(result.stderr || result.stdout).slice(0, 500)}`);
     }
     if (parsed.is_error) throw new Error(`claude: ${String(parsed.result).slice(0, 500)}`);
+    const usage = parsed.usage;
     return {
       output: parsed.structured_output ?? extractJson(parsed.result),
       cost_usd: parsed.total_cost_usd ?? null,
+      tokens: usage
+        ? {
+            input: (usage.input_tokens || 0) + (usage.cache_read_input_tokens || 0) + (usage.cache_creation_input_tokens || 0),
+            output: usage.output_tokens || 0,
+          }
+        : null,
     };
   }
 
@@ -806,7 +831,11 @@ async function review({ cwd, policyFile, base, head, title, body, env = process.
     history: history.filter((entry) => entry.fixes > 0),
     steps: results,
     ...decision,
-    cost_usd: results.reduce((sum, step) => sum + (step.cost_usd || 0), 0),
+    cost_usd: results.some((step) => step.cost_usd != null) ? results.reduce((sum, step) => sum + (step.cost_usd || 0), 0) : null,
+    tokens: results.reduce(
+      (sum, step) => (step.tokens ? { input: sum.input + (step.tokens.input || 0), output: sum.output + (step.tokens.output || 0) } : sum),
+      { input: 0, output: 0 },
+    ),
     commentable: Object.fromEntries(Object.entries(commentableLines(change.diff)).map(([file, set]) => [file, [...set]])),
   };
 }
@@ -827,10 +856,44 @@ function findingLocation(finding, { server, repo, sha }) {
   return server ? `[\`${label}\`](${server}/${repo}/blob/${sha}/${finding.file}${anchor})` : `\`${label}\``;
 }
 
+function formatTokens(tokens) {
+  const k = (count) => (count >= 1000 ? `${Math.round(count / 1000)}k` : String(count));
+  return `${k(tokens.input || 0)} in, ${k(tokens.output || 0)} out tokens`;
+}
+
+function formatDollars(cost) {
+  if (cost >= 0.1) return `$${cost.toFixed(2)}`;
+  // A cent or less shouldn't read as $0.00.
+  return `$${Number(cost.toPrecision(2))}`;
+}
+
+// "$0.012 (31k in, 2k out tokens)".
 function formatCost(cost, tokens) {
-  if (cost != null) return `$${cost.toFixed(2)}`;
-  if (tokens) return `${Math.round(tokens.input / 1000)}k in, ${Math.round(tokens.output / 1000)}k out tokens`;
+  const hasTokens = tokens && (tokens.input || tokens.output);
+  if (cost != null) return hasTokens ? `${formatDollars(cost)} (${formatTokens(tokens)})` : formatDollars(cost);
+  if (hasTokens) return formatTokens(tokens);
   return "n/a";
+}
+
+// The cost table for the Actions job summary, which keeps each run's spend
+// next to its logs.
+function costSummary(result) {
+  const rows = result.steps.map((step) => {
+    const model = step.harness ? `${step.harness} ${step.model}` : "none";
+    const state = step.skipped ? "skipped" : step.error ? "failed" : "ran";
+    return `| ${step.name} | ${model} | ${state} | ${formatCost(step.cost_usd ?? null, step.tokens)} |`;
+  });
+  return [
+    "## AI review cost",
+    "",
+    "| Step | Model | Status | Cost |",
+    "| --- | --- | --- | --- |",
+    ...rows,
+    `| **Total** | | | **${formatCost(result.cost_usd ?? null, result.tokens)}** |`,
+    "",
+    "Costs for API harnesses are estimates from token counts and list prices. Claude reports its own cost.",
+    "",
+  ].join("\n");
 }
 
 function buildComment(result, links = {}) {
@@ -880,7 +943,7 @@ function buildComment(result, links = {}) {
 
   const footer = [`Commit ${sha.slice(0, 7)}`];
   if (links.runUrl) footer.push(`[run](${links.runUrl})`);
-  footer.push(`total model cost ${formatCost(result.cost_usd || null)}`);
+  footer.push(`total model cost ${formatCost(result.cost_usd ?? null, result.tokens)}`);
   lines.push(`<sub>${footer.join(" · ")}</sub>`);
 
   let body = lines.join("\n\n");
@@ -952,6 +1015,7 @@ async function ciReview({ cwd, eventPath, policyFile, outFile, firstReview, env 
   });
   fs.mkdirSync(path.dirname(outFile), { recursive: true });
   fs.writeFileSync(outFile, JSON.stringify(redact(result, env), null, 2));
+  if (env.GITHUB_STEP_SUMMARY) fs.appendFileSync(env.GITHUB_STEP_SUMMARY, costSummary(result));
   return result;
 }
 
@@ -1068,7 +1132,7 @@ async function main(argv) {
       outFile: options.out,
       firstReview: options.firstReview,
     });
-    console.log(`Verdict: ${result.verdict}, tier ${result.tier}, ${result.findings.length} findings.`);
+    console.log(`Verdict: ${result.verdict}, tier ${result.tier}, ${result.findings.length} findings, cost ${formatCost(result.cost_usd ?? null, result.tokens)}.`);
     return 0;
   }
 
@@ -1102,6 +1166,8 @@ module.exports = {
   buildFileContext,
   buildPackage,
   chatConfig,
+  costFromTokens,
+  costSummary,
   childEnv,
   ciReview,
   commentableLines,
@@ -1109,6 +1175,7 @@ module.exports = {
   extractJson,
   filterDiff,
   findingKey,
+  formatCost,
   globToRegExp,
   harnessAvailable,
   inlineComments,
