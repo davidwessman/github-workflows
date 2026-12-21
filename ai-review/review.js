@@ -6,8 +6,9 @@
 // the change and the repository's own history. Models report findings; they
 // never decide on their own whether a change is safe.
 //
-// In CI, ai-review/action.yml loads this file through actions/github-script
-// and calls `run`. On a laptop, run it directly:
+// In CI, ai-review/action.yml runs `review.js --ci` in a step without the
+// GitHub token, then posts the result with `publish` through
+// actions/github-script. On a laptop, run it directly:
 //
 //   npx github:davidwessman/github-workflows ai-review --base origin/main
 //
@@ -84,10 +85,26 @@ const TIER_LABELS = [
 // ---------------------------------------------------------------------------
 // Policy
 
-function loadPolicy(file) {
-  if (!file || !fs.existsSync(file)) return { ...DEFAULT_POLICY };
-  const custom = JSON.parse(fs.readFileSync(file, "utf8"));
-  return { ...DEFAULT_POLICY, ...custom };
+// Reads a repository file from `ref`, or from the working tree when `ref` is
+// empty. In CI, configuration comes from the PR's base commit, so a pull
+// request cannot loosen its own review by changing the policy, prompts or
+// rules. Returns null when the file does not exist.
+function readRepoFile(cwd, file, ref) {
+  if (ref) {
+    try {
+      return execFileSync("git", ["show", `${ref}:${file}`], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], maxBuffer: 64 * 1024 * 1024 });
+    } catch {
+      return null;
+    }
+  }
+  const full = path.resolve(cwd, file);
+  return fs.existsSync(full) ? fs.readFileSync(full, "utf8") : null;
+}
+
+function loadPolicy(cwd, file, ref) {
+  const text = file ? readRepoFile(cwd, file, ref) : null;
+  if (!text) return { ...DEFAULT_POLICY };
+  return { ...DEFAULT_POLICY, ...JSON.parse(text) };
 }
 
 // Turns a glob into a regular expression. `**` matches across directories,
@@ -202,9 +219,13 @@ function assessRisk({ files, policy, history }) {
   const counted = files.filter((file) => !matchesAny(file.file, policy.ignore));
   const lines = counted.reduce((sum, file) => sum + file.added + file.deleted, 0);
 
-  if (files.length > 0 && files.every((file) => matchesAny(file.file, [...policy.routine, ...policy.ignore]))) {
+  if (files.length > 0 && files.every((file) => matchesAny(file.file, policy.routine))) {
     tier = 0;
     reasons.push("Only routine files changed.");
+  }
+  const ignored = files.filter((file) => matchesAny(file.file, policy.ignore));
+  if (ignored.length > 0 && ignored.length === files.length) {
+    reasons.push("Only lock files or generated files changed, and the models do not see those. Check them by hand.");
   }
   if (lines > policy.max_lines) {
     raise(2, `${lines} changed lines, over the limit of ${policy.max_lines}.`);
@@ -223,16 +244,16 @@ function assessRisk({ files, policy, history }) {
 }
 
 function findingKey(finding) {
-  const source = [finding.file, finding.title.toLowerCase().replace(/\W+/g, " ").trim()].join("|");
+  const source = [finding.file, finding.line ?? "", finding.title.toLowerCase().replace(/\W+/g, " ").trim()].join("|");
   return crypto.createHash("sha256").update(source).digest("hex").slice(0, 12);
 }
 
 function decide({ risk, steps, policy }) {
   const findings = steps
     .flatMap((step) => (step.output?.findings || []).map((finding) => ({ ...finding, step: step.name, key: findingKey(finding) })))
-    // Two steps can report the same problem; keep the first.
-    .filter((finding, index, all) => all.findIndex((other) => other.key === finding.key) === index)
-    .sort((a, b) => SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity] || b.confidence - a.confidence);
+    .sort((a, b) => SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity] || b.confidence - a.confidence)
+    // Two steps can report the same problem; keep the most severe report.
+    .filter((finding, index, all) => all.findIndex((other) => other.key === finding.key) === index);
 
   const blocking = findings.filter(
     (finding) => policy.block_on.includes(finding.severity) && finding.confidence >= policy.min_confidence,
@@ -377,7 +398,8 @@ function commandExists(command) {
 function harnessAvailable(harness, { env, local, exists = commandExists }) {
   if (harness.harness === "command") return Array.isArray(harness.command) && exists(harness.command[0]);
   if (harness.harness === "claude") {
-    if (local) return exists("claude");
+    if (!exists("claude")) return false;
+    if (local) return true;
     return Boolean(
       env.ANTHROPIC_API_KEY ||
         env.CLAUDE_CODE_OAUTH_TOKEN ||
@@ -387,7 +409,8 @@ function harnessAvailable(harness, { env, local, exists = commandExists }) {
     );
   }
   if (harness.harness === "codex") {
-    if (local) return exists("codex");
+    if (!exists("codex")) return false;
+    if (local) return true;
     return Boolean(env.OPENAI_API_KEY || env.CODEX_API_KEY);
   }
   return false;
@@ -436,6 +459,9 @@ function runProcess(command, args, { cwd, input, timeoutMs, env }) {
       clearTimeout(timer);
       resolve({ code, stdout, stderr });
     });
+    // A CLI that exits before reading its whole prompt closes the pipe; the
+    // exit code reports that, so the write error is not a crash.
+    child.stdin.on("error", () => {});
     child.stdin.end(input);
   });
 }
@@ -505,28 +531,39 @@ async function runHarness(choice, { prompt, schema, cwd, timeoutMs, env: fullEnv
   throw new Error(`Unknown harness "${choice.harness}".`);
 }
 
-async function runStep(step, { packageText, schema, cwd, env, local, policy, firstReview, promptsDir, runner = runHarness }) {
+async function runStep(step, { packageText, schema, cwd, env, local, policy, firstReview, promptsDir, configRef, runner = runHarness, now = Date.now }) {
   const choice = pickHarness(step, { env, local });
   const label = { name: step.name };
   if (!choice) {
     return { ...label, skipped: `No credentials for ${[step.harness, ...(step.fallback || []).map((f) => f.harness)].join(" or ")}.` };
   }
 
-  const templateFile = step.prompt ? path.resolve(cwd, step.prompt) : path.join(promptsDir, `${step.name}.md`);
-  const template = fs.readFileSync(templateFile, "utf8");
   const passes = firstReview ? Math.max(1, step.passes || 1) : 1;
-  const timeoutMs = (policy.step_timeout_minutes || 10) * 60000;
+  // All passes of a step share one time budget, so the job timeout holds.
+  const deadline = now() + (policy.step_timeout_minutes || 10) * 60000;
   const merged = { summary: "", needs_human: false, needs_human_reason: "", findings: [] };
+  const base = { ...label, harness: choice.harness, model: choice.model || "default" };
   let cost = null;
+  let completed = 0;
 
   try {
+    const template = step.prompt
+      ? readRepoFile(cwd, step.prompt, configRef)
+      : fs.existsSync(path.join(promptsDir, `${step.name}.md`))
+        ? fs.readFileSync(path.join(promptsDir, `${step.name}.md`), "utf8")
+        : null;
+    if (!template) throw new Error(`No prompt for step "${step.name}": set "prompt" to a file in the repository.`);
+
     for (let pass = 0; pass < passes; pass++) {
+      const timeoutMs = deadline - now();
+      if (timeoutMs < 60000) break;
       const prompt = [template, packageText, previousFindingsNote(merged.findings), outputInstructions(schema)]
         .filter(Boolean)
         .join("\n\n");
       const result = await runner(choice, { prompt, schema, cwd, timeoutMs, env, budgetUsd: step.max_budget_usd });
       const output = normalizeOutput(result.output);
       if (result.cost_usd != null) cost = (cost || 0) + result.cost_usd;
+      completed++;
 
       const known = new Set(merged.findings.map(findingKey));
       const fresh = output.findings.filter((finding) => !known.has(findingKey(finding)));
@@ -538,9 +575,11 @@ async function runStep(step, { packageText, schema, cwd, env, local, policy, fir
       }
       if (fresh.length === 0) break;
     }
-    return { ...label, harness: choice.harness, model: choice.model || "default", cost_usd: cost, output: merged };
+    if (completed === 0) throw new Error("The step ran out of time before its first pass.");
+    return { ...base, cost_usd: cost, output: merged };
   } catch (error) {
-    return { ...label, harness: choice.harness, model: choice.model || "default", cost_usd: cost, error: error.message };
+    // Findings from passes that finished still count.
+    return { ...base, cost_usd: cost, error: error.message, ...(completed > 0 ? { output: merged } : {}) };
   }
 }
 
@@ -560,11 +599,6 @@ function gitNoIndex(args, cwd) {
     if (error.status === 1) return String(error.stdout);
     throw error;
   }
-}
-
-function readIfExists(cwd, file) {
-  const full = path.join(cwd, file);
-  return fs.existsSync(full) ? fs.readFileSync(full, "utf8") : null;
 }
 
 function gatherChange({ cwd, base, head, title, body, local }) {
@@ -592,12 +626,14 @@ function gatherChange({ cwd, base, head, title, body, local }) {
   };
 }
 
-function gatherHistory({ cwd, files, policy }) {
+// History before the change: the PR's own commits are not past fixes.
+function gatherHistory({ cwd, files, policy, base }) {
   const commitsByFile = {};
-  for (const file of files.slice(0, MAX_HISTORY_FILES)) {
+  const reviewed = files.filter((file) => !matchesAny(file.file, policy.ignore));
+  for (const file of reviewed.slice(0, MAX_HISTORY_FILES)) {
     let output = "";
     try {
-      output = git(["log", `--since=${policy.history_months} months ago`, "--format=%H%x1f%s", "--", file.file], cwd);
+      output = git(["log", base, `--since=${policy.history_months} months ago`, "--format=%H%x1f%s", "--", file.file], cwd);
     } catch {
       output = "";
     }
@@ -623,19 +659,19 @@ function filterDiff(diff, policy) {
     .join("");
 }
 
-async function review({ cwd, policyFile, base, head, title, body, env = process.env, local = false, firstReview = true, only }) {
-  const policy = loadPolicy(policyFile);
+async function review({ cwd, policyFile, base, head, title, body, env = process.env, local = false, firstReview = true, only, configRef = null }) {
+  const policy = loadPolicy(cwd, policyFile, configRef);
   const schema = JSON.parse(fs.readFileSync(path.join(__dirname, "schema.json"), "utf8"));
   const change = gatherChange({ cwd, base, head, title, body, local });
-  const history = gatherHistory({ cwd, files: change.files, policy });
+  const history = gatherHistory({ cwd, files: change.files, policy, base: change.base });
   const risk = assessRisk({ files: change.files, policy, history });
 
   const instructions = policy.instructions
-    .map((file) => ({ file, content: readIfExists(cwd, file) }))
+    .map((file) => ({ file, content: readRepoFile(cwd, file, configRef) }))
     .filter((item) => item.content);
   const rules = policy.rules
     .filter((rule) => change.files.some((file) => matchesAny(file.file, rule.paths)))
-    .map((rule) => ({ ...rule, content: readIfExists(cwd, rule.file) }))
+    .map((rule) => ({ ...rule, content: readRepoFile(cwd, rule.file, configRef) }))
     .filter((rule) => rule.content);
   const diff = truncate(filterDiff(change.diff, policy), DIFF_LIMIT);
   const packageText = buildPackage({ change, risk, history, instructions, rules, diff });
@@ -643,7 +679,7 @@ async function review({ cwd, policyFile, base, head, title, body, env = process.
   const steps = (only ? policy.steps.filter((step) => only.includes(step.name)) : policy.steps);
   const results = await Promise.all(
     steps.map((step) =>
-      runStep(step, { packageText, schema, cwd, env, local, policy, firstReview, promptsDir: path.join(__dirname, "prompts") }),
+      runStep(step, { packageText, schema, cwd, env, local, policy, firstReview, configRef, promptsDir: path.join(__dirname, "prompts") }),
     ),
   );
 
@@ -762,44 +798,45 @@ function inlineComments(result, postedKeys) {
 // ---------------------------------------------------------------------------
 // GitHub
 
-async function publish({ github, context, core, result, comment }) {
-  const { owner, repo } = context.repo;
-  const runUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
-  const body = buildComment(result, { server: context.serverUrl, repo: `${owner}/${repo}`, runUrl });
-  await core.summary.addRaw(body).write();
+// Replaces every secret value from the environment that appears in the
+// result. A prompt injected through the PR could make a model read a key
+// (a read-only sandbox can still read files and /proc) and quote it in a
+// finding, and GitHub does not mask secrets in comments.
+function redact(value, env) {
+  const secrets = Object.entries(env)
+    .filter(([key, secret]) => /KEY|TOKEN|SECRET|PASSWORD/i.test(key) && typeof secret === "string" && secret.length >= 8)
+    .map(([, secret]) => secret);
+  if (secrets.length === 0) return value;
+  const clean = (item) => {
+    if (typeof item === "string") return secrets.reduce((text, secret) => text.split(secret).join("[redacted]"), item);
+    if (Array.isArray(item)) return item.map(clean);
+    if (item && typeof item === "object") return Object.fromEntries(Object.entries(item).map(([key, entry]) => [key, clean(entry)]));
+    return item;
+  };
+  return clean(value);
+}
 
-  const number = context.payload.pull_request?.number;
-  if (!comment || !number) return;
+// The review step in CI. It runs in its own process, without the GitHub
+// token: action.yml posts the result in a later step.
+async function ciReview({ cwd, eventPath, policyFile, outFile, firstReview, env = process.env }) {
+  const event = JSON.parse(fs.readFileSync(eventPath, "utf8"));
+  const pullRequest = event.pull_request;
+  if (!pullRequest) throw new Error("AI review only runs on pull requests.");
 
-  try {
-    const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: number, per_page: 100 });
-    const existing = comments.find((item) => item.body?.includes(MARKER));
-    if (existing) {
-      await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
-    } else {
-      await github.rest.issues.createComment({ owner, repo, issue_number: number, body });
-    }
-
-    const reviewComments = await github.paginate(github.rest.pulls.listReviewComments, { owner, repo, pull_number: number, per_page: 100 });
-    const posted = new Set(
-      reviewComments.map((item) => item.body?.match(/<!-- ai-review:(\w+) -->/)?.[1]).filter(Boolean),
-    );
-    const inline = inlineComments(result, posted);
-    if (inline.length > 0) {
-      await github.rest.pulls.createReview({
-        owner,
-        repo,
-        pull_number: number,
-        commit_id: result.change.head,
-        event: "COMMENT",
-        body: `${MARKER}\nAI review: ${inline.length} new finding${inline.length === 1 ? "" : "s"} on changed lines. The summary comment has the rest.`,
-        comments: inline,
-      });
-    }
-  } catch (error) {
-    // Pull requests from forks and Dependabot get a read-only token.
-    core.warning(`Could not comment on the pull request: ${error.message}`);
-  }
+  const result = await review({
+    cwd,
+    policyFile,
+    base: pullRequest.base.sha,
+    head: pullRequest.head.sha,
+    title: pullRequest.title,
+    body: pullRequest.body || "",
+    env,
+    firstReview,
+    configRef: pullRequest.base.sha,
+  });
+  fs.mkdirSync(path.dirname(outFile), { recursive: true });
+  fs.writeFileSync(outFile, JSON.stringify(redact(result, env), null, 2));
+  return result;
 }
 
 async function isFirstReview({ github, context }) {
@@ -810,35 +847,56 @@ async function isFirstReview({ github, context }) {
   return !comments.some((item) => item.body?.includes(MARKER));
 }
 
-async function run({ github, context, core, cwd, policyFile, outFile, comment, failOnBlocking }) {
-  const pullRequest = context.payload.pull_request;
-  if (!pullRequest) {
-    core.notice("AI review only runs on pull requests.");
+async function publish({ github, context, core, outFile, comment, failOnBlocking }) {
+  if (!fs.existsSync(outFile)) {
+    core.setFailed("The review step wrote no result; see its log.");
     return;
   }
-
-  const result = await review({
-    cwd,
-    policyFile,
-    base: pullRequest.base.sha,
-    head: pullRequest.head.sha,
-    title: pullRequest.title,
-    body: pullRequest.body || "",
-    firstReview: await isFirstReview({ github, context }),
-  });
-
-  fs.mkdirSync(path.dirname(outFile), { recursive: true });
-  fs.writeFileSync(outFile, JSON.stringify(result, null, 2));
+  const result = JSON.parse(fs.readFileSync(outFile, "utf8"));
+  const { owner, repo } = context.repo;
+  const runUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
+  const body = buildComment(result, { server: context.serverUrl, repo: `${owner}/${repo}`, runUrl });
+  await core.summary.addRaw(body).write();
   for (const step of result.steps) {
     if (step.error) core.warning(`Step ${step.name} failed: ${step.error}`);
     if (step.skipped) core.notice(`Step ${step.name} skipped: ${step.skipped}`);
   }
-
-  await publish({ github, context, core, result, comment });
-
   core.setOutput("verdict", result.verdict);
   core.setOutput("tier", String(result.tier));
-  core.setOutput("result", outFile);
+
+  const number = context.payload.pull_request?.number;
+  if (comment && number) {
+    try {
+      const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: number, per_page: 100 });
+      const existing = comments.find((item) => item.body?.includes(MARKER));
+      if (existing) {
+        await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+      } else {
+        await github.rest.issues.createComment({ owner, repo, issue_number: number, body });
+      }
+
+      const reviewComments = await github.paginate(github.rest.pulls.listReviewComments, { owner, repo, pull_number: number, per_page: 100 });
+      const posted = new Set(
+        reviewComments.map((item) => item.body?.match(/<!-- ai-review:(\w+) -->/)?.[1]).filter(Boolean),
+      );
+      const inline = inlineComments(result, posted);
+      if (inline.length > 0) {
+        await github.rest.pulls.createReview({
+          owner,
+          repo,
+          pull_number: number,
+          commit_id: result.change.head,
+          event: "COMMENT",
+          body: `${MARKER}\nAI review: ${inline.length} new finding${inline.length === 1 ? "" : "s"} on changed lines. The summary comment has the rest.`,
+          comments: inline,
+        });
+      }
+    } catch (error) {
+      // Pull requests from forks and Dependabot get a read-only token.
+      core.warning(`Could not comment on the pull request: ${error.message}`);
+    }
+  }
+
   if (failOnBlocking && result.verdict === "changes_requested") {
     core.setFailed(`AI review found ${result.blocking.length} blocking finding(s).`);
   }
@@ -848,7 +906,7 @@ async function run({ github, context, core, cwd, policyFile, outFile, comment, f
 // Command line, for a review on a laptop before pushing
 
 function parseArgs(argv) {
-  const options = { base: null, policy: ".github/ai-review.json", out: null, only: null, json: false };
+  const options = { base: null, policy: ".github/ai-review.json", out: null, only: null, json: false, ci: false, firstReview: true };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--base") options.base = argv[++i];
@@ -856,6 +914,8 @@ function parseArgs(argv) {
     else if (arg === "--out") options.out = argv[++i];
     else if (arg === "--steps") options.only = argv[++i].split(",");
     else if (arg === "--json") options.json = true;
+    else if (arg === "--ci") options.ci = true;
+    else if (arg === "--first-review") options.firstReview = argv[++i] !== "false";
     else if (arg === "--help" || arg === "-h") options.help = true;
     else throw new Error(`Unknown option ${arg}`);
   }
@@ -864,9 +924,9 @@ function parseArgs(argv) {
 
 const USAGE = `Usage: ai-review [--base <ref>] [--policy <file>] [--steps a,b] [--out <file>] [--json]
 
-Reviews the current branch, uncommitted changes included, against --base
-(default: the remote's default branch). Uses the claude and codex CLIs you are
-signed in to. Exits with 1 when a finding blocks.`;
+Reviews the current branch, uncommitted and untracked files included, against
+--base (default: the remote's default branch). Uses the claude and codex CLIs
+you are signed in to. Exits with 1 when a finding blocks.`;
 
 function defaultBase(cwd) {
   try {
@@ -883,9 +943,22 @@ async function main(argv) {
     return 0;
   }
   const cwd = git(["rev-parse", "--show-toplevel"], process.cwd()).trim();
+
+  if (options.ci) {
+    const result = await ciReview({
+      cwd,
+      eventPath: process.env.GITHUB_EVENT_PATH,
+      policyFile: options.policy,
+      outFile: options.out,
+      firstReview: options.firstReview,
+    });
+    console.log(`Verdict: ${result.verdict}, tier ${result.tier}, ${result.findings.length} findings.`);
+    return 0;
+  }
+
   const result = await review({
     cwd,
-    policyFile: path.resolve(cwd, options.policy),
+    policyFile: options.policy,
     base: options.base || defaultBase(cwd),
     head: "HEAD",
     local: true,
@@ -912,6 +985,7 @@ module.exports = {
   buildComment,
   buildPackage,
   childEnv,
+  ciReview,
   commentableLines,
   decide,
   extractJson,
@@ -920,6 +994,7 @@ module.exports = {
   globToRegExp,
   harnessAvailable,
   inlineComments,
+  isFirstReview,
   loadPolicy,
   main,
   matchesAny,
@@ -927,8 +1002,10 @@ module.exports = {
   parseArgs,
   parseNumstat,
   pickHarness,
+  publish,
+  readRepoFile,
+  redact,
   review,
-  run,
   runStep,
   summarizeHistory,
 };

@@ -63,17 +63,23 @@ What it does on each push to a pull request:
 2. Sets a risk tier in plain code: routine (only docs), small, needs a human
    (over `max_lines`, or a file with many past fixes), or high risk (a path in
    `high_risk`). A model can raise the tier, never lower it.
-3. Runs the review steps in parallel, each on its own harness and model. The
-   steps can only read files: Claude Code gets `Read`, `Grep` and `Glob`, Codex
-   runs in its read-only sandbox, and neither gets the GitHub token or the
-   other vendor's key. A step with `passes` runs again on the first review to
-   find what the first pass missed.
+3. Runs the review steps in parallel, each on its own harness and model. A
+   step with `passes` runs again on the first review to find what the first
+   pass missed.
 4. Blocks on findings at a `block_on` severity with at least `min_confidence`,
    and creates or updates one comment with the verdict, tier, findings and
    cost per step. Findings on changed lines also get an inline comment, once.
    The full result is kept as an `ai-review-<pr>-<attempt>` artifact.
 
 It never approves a pull request.
+
+**Safety.** The policy, prompts, area rules and instruction files are read
+from the pull request's base commit, so a PR cannot loosen its own review.
+The models run in a step that never gets the GitHub token, can only read
+files (Claude Code gets `Read`, `Grep` and `Glob`; Codex runs in its read-only
+sandbox), and get no other vendor's key. Any secret value from the
+environment that turns up in a model's answer is replaced before the result
+is saved or posted.
 
 **Models.** Each step names a `harness` and a `model`, so a team can review
 with a model family it does not write code with. Harnesses:
@@ -118,7 +124,7 @@ jobs:
 | ------------------ | ------- | ------------------------ | ----------- |
 | `policy`           | string  | `.github/ai-review.json` | Path to the review policy |
 | `fail_on_blocking` | boolean | `false`                  | Fail the check when a finding blocks |
-| `timeout_minutes`  | number  | `20`                     | Job timeout |
+| `timeout_minutes`  | number  | `30`                     | Job timeout. Each step gets `step_timeout_minutes` (10) for all its passes |
 
 Secrets: `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `OPENAI_API_KEY`, all
 optional. Outputs: `verdict` (`passed`, `changes_requested` or `incomplete`)

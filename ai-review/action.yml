@@ -6,7 +6,7 @@ description: >
 
 inputs:
   policy:
-    description: Path to the repository's review policy (JSON), relative to the checkout.
+    description: Path to the repository's review policy (JSON), read from the PR's base commit.
     required: false
     default: .github/ai-review.json
   fail_on_blocking:
@@ -85,30 +85,53 @@ runs:
           printenv OPENAI_API_KEY | codex login --with-api-key
         fi
 
-    - name: Review
-      id: review
+    - name: Check for an earlier review
+      id: earlier
       uses: actions/github-script@v9.0.0
       env:
         AI_REVIEW_ACTION_PATH: ${{ github.action_path }}
-        AI_REVIEW_POLICY: ${{ inputs.policy }}
-        AI_REVIEW_OUT: ${{ runner.temp }}/ai-review/result.json
-        AI_REVIEW_COMMENT: ${{ inputs.comment }}
-        AI_REVIEW_FAIL_ON_BLOCKING: ${{ inputs.fail_on_blocking }}
-        ANTHROPIC_API_KEY: ${{ inputs.anthropic_api_key }}
-        CLAUDE_CODE_OAUTH_TOKEN: ${{ inputs.claude_code_oauth_token }}
-        OPENAI_API_KEY: ${{ inputs.openai_api_key }}
       with:
         github-token: ${{ inputs.github_token }}
         script: |
           const path = require("path");
           const ai = require(path.join(process.env.AI_REVIEW_ACTION_PATH, "review.js"));
-          const cwd = process.env.GITHUB_WORKSPACE;
-          await ai.run({
+          core.setOutput("first", String(await ai.isFirstReview({ github, context })));
+
+    # Runs the models in a step that never gets the GitHub token. The policy,
+    # prompts and rules are read from the PR's base commit.
+    - name: Review
+      shell: bash
+      env:
+        ANTHROPIC_API_KEY: ${{ inputs.anthropic_api_key }}
+        CLAUDE_CODE_OAUTH_TOKEN: ${{ inputs.claude_code_oauth_token }}
+        OPENAI_API_KEY: ${{ inputs.openai_api_key }}
+        AI_REVIEW_POLICY: ${{ inputs.policy }}
+        AI_REVIEW_FIRST: ${{ steps.earlier.outputs.first }}
+        AI_REVIEW_OUT: ${{ runner.temp }}/ai-review/result.json
+      run: |
+        node "$GITHUB_ACTION_PATH/review.js" --ci \
+          --policy "$AI_REVIEW_POLICY" \
+          --first-review "$AI_REVIEW_FIRST" \
+          --out "$AI_REVIEW_OUT"
+
+    - name: Comment
+      id: review
+      if: ${{ !cancelled() }}
+      uses: actions/github-script@v9.0.0
+      env:
+        AI_REVIEW_ACTION_PATH: ${{ github.action_path }}
+        AI_REVIEW_OUT: ${{ runner.temp }}/ai-review/result.json
+        AI_REVIEW_COMMENT: ${{ inputs.comment }}
+        AI_REVIEW_FAIL_ON_BLOCKING: ${{ inputs.fail_on_blocking }}
+      with:
+        github-token: ${{ inputs.github_token }}
+        script: |
+          const path = require("path");
+          const ai = require(path.join(process.env.AI_REVIEW_ACTION_PATH, "review.js"));
+          await ai.publish({
             github,
             context,
             core,
-            cwd,
-            policyFile: path.resolve(cwd, process.env.AI_REVIEW_POLICY),
             outFile: process.env.AI_REVIEW_OUT,
             comment: process.env.AI_REVIEW_COMMENT !== "false",
             failOnBlocking: process.env.AI_REVIEW_FAIL_ON_BLOCKING === "true",

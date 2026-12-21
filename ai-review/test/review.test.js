@@ -155,6 +155,8 @@ test("uses the step's model family when it has credentials, else the fallback", 
   assert.equal(review.pickHarness(step, { env: { ANTHROPIC_API_KEY: "k" }, local: false, exists }).model, "claude-opus-5-5");
   assert.equal(review.pickHarness(step, { env: {}, local: false, exists }), null);
   assert.equal(review.pickHarness(step, { env: {}, local: true, exists: (c) => c === "claude" }).harness, "claude");
+  // Credentials are not enough when the CLI is not installed.
+  assert.equal(review.pickHarness(step, { env: { CODEX_API_KEY: "k", ANTHROPIC_API_KEY: "k" }, local: false, exists: (c) => c === "claude" }).harness, "claude");
 });
 
 test("inline comments only on changed lines, once", () => {
@@ -272,17 +274,33 @@ test("model CLIs get no GitHub tokens and no other vendor's keys", () => {
   assert.deepEqual(review.childEnv(env, "codex"), { PATH: "/bin", OPENAI_API_KEY: "o" });
 });
 
-test("in CI, comments once, updates the comment later, and posts each inline finding once", async () => {
+test("in CI, reads config from the base commit, comments once, updates it later, and posts each inline finding once", async () => {
   const repo = tempRepo();
   repo.write("a.rb", "one\n");
+  repo.write(".github/ai-review.json", JSON.stringify({ steps: [{ name: "correctness", harness: "command", command: [process.execPath, fakeModel] }] }));
   const base = repo.commit("Initial");
   repo.git("checkout", "-q", "-b", "feature");
   repo.write("a.rb", "one\ntwo\n");
+  // The PR tries to switch its own review off.
+  repo.write(".github/ai-review.json", JSON.stringify({ block_on: [], steps: [] }));
   const head = repo.commit("Add two");
 
-  const policyFile = path.join(repo.dir, "policy.json");
-  fs.writeFileSync(policyFile, JSON.stringify({ steps: [{ name: "correctness", harness: "command", command: [process.execPath, fakeModel] }] }));
-  process.env.FAKE_MODEL_ANSWER = JSON.stringify({ summary: "s", needs_human: false, needs_human_reason: "", findings: [finding({ file: "a.rb", line: 2 })] });
+  const secret = "sk-test-0123456789";
+  const env = {
+    ...process.env,
+    OPENAI_API_KEY: secret,
+    FAKE_MODEL_ANSWER: JSON.stringify({ summary: `I found ${secret}`, needs_human: false, needs_human_reason: "", findings: [finding({ file: "a.rb", line: 2 })] }),
+  };
+  const eventPath = path.join(repo.dir, "..", `${path.basename(repo.dir)}-event.json`);
+  const pullRequest = { number: 7, title: "Add two", body: "Why: because.", base: { sha: base }, head: { sha: head } };
+  fs.writeFileSync(eventPath, JSON.stringify({ pull_request: pullRequest }));
+  const outFile = path.join(repo.dir, "..", `${path.basename(repo.dir)}-out`, "result.json");
+
+  const result = await review.ciReview({ cwd: repo.dir, eventPath, policyFile: ".github/ai-review.json", outFile, firstReview: true, env });
+  assert.equal(result.verdict, "changes_requested");
+  const saved = fs.readFileSync(outFile, "utf8");
+  assert.doesNotMatch(saved, new RegExp(secret));
+  assert.match(saved, /I found \[redacted\]/);
 
   const issueComments = [];
   const reviewComments = [];
@@ -319,21 +337,62 @@ test("in CI, comments once, updates the comment later, and posts each inline fin
     warning: () => {},
     notice: () => {},
   };
-  const context = {
-    repo: { owner: "o", repo: "r" },
-    serverUrl: "https://github.com",
-    runId: 1,
-    payload: { pull_request: { number: 7, title: "Add two", body: "Why: because.", base: { sha: base }, head: { sha: head } } },
-  };
-  const outFile = path.join(repo.dir, "out", "result.json");
-  const options = { github, context, core, cwd: repo.dir, policyFile, outFile, comment: true, failOnBlocking: true };
+  const context = { repo: { owner: "o", repo: "r" }, serverUrl: "https://github.com", runId: 1, payload: { pull_request: pullRequest } };
 
-  await review.run(options);
-  await review.run(options);
-  delete process.env.FAKE_MODEL_ANSWER;
+  assert.equal(await review.isFirstReview({ github, context }), true);
+  await review.publish({ github, context, core, outFile, comment: true, failOnBlocking: true });
+  assert.equal(await review.isFirstReview({ github, context }), false);
+  await review.publish({ github, context, core, outFile, comment: true, failOnBlocking: true });
 
   assert.deepEqual(calls, ["create", "review:1", "update"]);
   assert.equal(summaries.length, 2);
   assert.equal(failures.length, 2);
-  assert.equal(JSON.parse(fs.readFileSync(outFile, "utf8")).verdict, "changes_requested");
+});
+
+test("a later pass that fails keeps the findings of earlier passes", async () => {
+  let calls = 0;
+  const runner = async () => {
+    calls++;
+    if (calls === 2) throw new Error("rate limited");
+    return { output: { summary: "s", needs_human: false, needs_human_reason: "", findings: [finding()] }, cost_usd: null };
+  };
+  const result = await review.runStep(
+    { name: "correctness", harness: "claude", model: "m", passes: 3 },
+    { packageText: "", schema: {}, cwd: os.tmpdir(), env: { ANTHROPIC_API_KEY: "k" }, local: true, policy, firstReview: true, promptsDir: path.join(__dirname, "..", "prompts"), runner },
+  );
+  assert.equal(result.error, "rate limited");
+  assert.equal(result.output.findings.length, 1);
+  const decision = review.decide({ risk: { tier: 1, lines: 1, reasons: [] }, steps: [result], policy });
+  assert.equal(decision.verdict, "changes_requested");
+});
+
+test("a step without a prompt fails alone", async () => {
+  const result = await review.runStep(
+    { name: "security", harness: "claude", model: "m" },
+    { packageText: "", schema: {}, cwd: os.tmpdir(), env: {}, local: true, policy, firstReview: true, promptsDir: path.join(__dirname, "..", "prompts"), runner: async () => ({}) },
+  );
+  assert.match(result.error, /No prompt for step "security"/);
+});
+
+test("duplicate findings keep the most severe report", () => {
+  const steps = [
+    { name: "intent", output: { findings: [finding({ severity: "minor", confidence: 0.4 })] } },
+    { name: "correctness", output: { findings: [finding()] } },
+  ];
+  const decision = review.decide({ risk: { tier: 1, lines: 1, reasons: [] }, steps, policy });
+  assert.equal(decision.findings.length, 1);
+  assert.equal(decision.findings[0].step, "correctness");
+  assert.equal(decision.verdict, "changes_requested");
+});
+
+test("a change to lock files only is not routine", () => {
+  const risk = review.assessRisk({ files: [{ file: "Gemfile.lock", added: 2, deleted: 2 }], policy, history: [] });
+  assert.equal(risk.tier, 1);
+  assert.match(risk.reasons[0], /Check them by hand/);
+});
+
+test("redacts secret values from the environment, wherever they appear", () => {
+  const env = { OPENAI_API_KEY: "sk-abcdefgh123", PATH: "/usr/bin:/bin:/usr/local/bin", SHORT_TOKEN: "abc" };
+  const result = review.redact({ a: ["key sk-abcdefgh123 here"], b: { c: "/usr/bin:/bin:/usr/local/bin" }, d: 3 }, env);
+  assert.deepEqual(result, { a: ["key [redacted] here"], b: { c: "/usr/bin:/bin:/usr/local/bin" }, d: 3 });
 });
