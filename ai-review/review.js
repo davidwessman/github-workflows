@@ -305,7 +305,7 @@ function decide({ risk, steps, policy }) {
   for (const step of steps) {
     if (step.output?.needs_human) {
       tier = Math.max(tier, 2);
-      reasons.push(`The ${step.name} step asked for a person: ${step.output.needs_human_reason || "no reason given"}`);
+      reasons.push(`The ${step.name} step asks for a person: ${firstSentence(step.output.needs_human_reason) || "no reason given."}`);
     }
   }
 
@@ -366,7 +366,10 @@ function buildPackage({ change, risk, history, instructions, rules, diff }) {
 function outputInstructions(schema) {
   return [
     "## Your answer",
-    "Do not change any file. When you are done, answer with only a JSON object that matches this schema:",
+    "Do not change any file. Write for a busy reviewer reading on a phone: plain words, short sentences, no restating the diff. " +
+      "A title says what is wrong in at most 12 words. An explanation is at most three sentences: the trigger, what goes wrong, and where. " +
+      "A suggestion is one sentence. Report each problem once.",
+    "When you are done, answer with only a JSON object that matches this schema:",
     "```json\n" + JSON.stringify(schema, null, 2) + "\n```",
   ].join("\n\n");
 }
@@ -843,14 +846,27 @@ async function review({ cwd, policyFile, base, head, title, body, env = process.
 // ---------------------------------------------------------------------------
 // Report
 
-function verdictLine(result) {
-  if (result.verdict === "changes_requested") return "**Changes requested.** Fix the blocking findings below, or reply to say why they are wrong.";
-  if (result.verdict === "incomplete") return "**Incomplete.** Some review steps did not run; see the table below.";
-  return "**No blocking findings.**";
+// The first line of the comment: what the author has to do, in a few words.
+function headline(result) {
+  if (result.verdict === "changes_requested") return "🛑 Changes requested";
+  if (result.verdict === "incomplete") return "⚠️ Incomplete review";
+  if (result.human_review) return "👀 No blockers, needs a human review";
+  return "✅ No blockers";
 }
 
+// The first sentence of a model's text, for lists that should stay short.
+function firstSentence(text, limit = 200) {
+  const clean = String(text || "").replace(/\s+/g, " ").trim();
+  // A sentence ends before a capital letter, and not at "e.g." or "i.e.".
+  const match = clean.match(/^.+?(?<!\b(?:e\.g|i\.e|etc|vs))[.!?](?=\s+[A-Z]|$)/);
+  const sentence = match ? match[0] : clean;
+  return sentence.length > limit ? `${sentence.slice(0, limit - 1).trimEnd()}…` : sentence;
+}
+
+const SEVERITY_ICONS = { blocker: "🔴", major: "🟠", minor: "🟡" };
+
 function findingLocation(finding, { server, repo, sha }) {
-  if (!finding.file) return "the PR as a whole";
+  if (!finding.file) return "whole PR";
   const anchor = finding.line ? `#L${finding.line}` : "";
   const label = `${finding.file}${finding.line ? `:${finding.line}` : ""}`;
   return server ? `[\`${label}\`](${server}/${repo}/blob/${sha}/${finding.file}${anchor})` : `\`${label}\``;
@@ -898,48 +914,66 @@ function costSummary(result) {
 
 function buildComment(result, links = {}) {
   const sha = result.change.head;
-  const lines = [MARKER, "## AI review", verdictLine(result)];
-
-  lines.push(
-    `**${TIER_LABELS[result.tier]}.** ${result.human_review ? "A person should review this PR before it merges." : "An approving human review can be light."}`,
-  );
-  if (result.reasons.length > 0) lines.push(result.reasons.map((reason) => `- ${reason}`).join("\n"));
-
   const blocking = new Set(result.blocking);
   const shown = result.findings.filter((finding) => finding.severity !== "minor" || finding.confidence >= 0.5);
-  if (shown.length > 0) {
-    lines.push("### Findings");
-    lines.push(
-      shown
-        .map((finding) => {
-          const tag = blocking.has(finding.key) ? "🛑 blocking" : finding.severity;
-          const head = `- **${finding.title}** (${tag}, ${finding.step}, confidence ${finding.confidence.toFixed(1)}) in ${findingLocation(finding, { ...links, sha })}`;
-          const detail = [finding.explanation, finding.suggestion && `Suggestion: ${finding.suggestion}`].filter(Boolean).join(" ");
-          return detail ? `${head}\n  ${detail.replace(/\n/g, "\n  ")}` : head;
-        })
-        .join("\n"),
-    );
-  }
+  const counts = ["blocker", "major", "minor"]
+    .map((severity) => [severity, shown.filter((finding) => finding.severity === severity).length])
+    .filter(([, count]) => count > 0)
+    .map(([severity, count]) => `${count} ${severity}`);
 
+  const lines = [MARKER, `## AI review: ${headline(result)}`];
   lines.push(
-    "### Steps",
-    "| Step | Model | Findings | Cost |\n| --- | --- | --- | --- |\n" +
-      result.steps
-        .map((step) => {
-          const status = step.skipped ? `skipped: ${step.skipped}` : step.error ? `failed: ${step.error.split("\n")[0].slice(0, 120)}` : String(step.output.findings.length);
-          return `| ${step.name} | ${step.harness ? `${step.harness} ${step.model}` : "none"} | ${status.replace(/\|/g, "\\|")} | ${formatCost(step.cost_usd, step.tokens)} |`;
-        })
-        .join("\n"),
+    [`**Tier ${result.tier}**`, shown.length > 0 ? `${shown.length} ${shown.length === 1 ? "finding" : "findings"} (${counts.join(", ")})` : "no findings"].join(" · "),
   );
+  if (result.verdict === "changes_requested") lines.push("Fix the 🛑 findings, or reply to say why they are wrong.");
+  if (result.verdict === "incomplete") lines.push("Some steps did not run. See the details at the bottom.");
 
-  const summaries = result.steps.filter((step) => step.output?.summary);
-  if (summaries.length > 0) {
+  if (result.reasons.length > 0) {
+    lines.push(`**Why tier ${result.tier}**\n${result.reasons.map((reason) => `- ${reason}`).join("\n")}`);
+  }
+
+  if (shown.length > 0) {
+    // Blocking first, then by severity; the details are folded away so the
+    // list reads at a glance.
+    const ordered = [...shown].sort(
+      (a, b) => Number(blocking.has(b.key)) - Number(blocking.has(a.key)) || SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity],
+    );
     lines.push(
-      "<details><summary>Step summaries</summary>\n\n" +
-        summaries.map((step) => `**${step.name}:** ${step.output.summary}`).join("\n\n") +
-        "\n\n</details>",
+      "### Findings\n" +
+        ordered
+          .map((finding, index) => {
+            const icon = blocking.has(finding.key) ? "🛑" : SEVERITY_ICONS[finding.severity] || "•";
+            const head = `${index + 1}. ${icon} **${finding.title}** · ${findingLocation(finding, { ...links, sha })}`;
+            const detail = [
+              finding.explanation,
+              finding.suggestion && `**Fix:** ${finding.suggestion}`,
+              `<sub>${finding.severity}${blocking.has(finding.key) ? ", blocking" : ""} · ${finding.step} · confidence ${finding.confidence.toFixed(1)}</sub>`,
+            ]
+              .filter(Boolean)
+              .join("\n\n");
+            return `${head}\n   <details><summary>Details</summary>\n\n   ${detail.replace(/\n(?=.)/g, "\n   ")}\n\n   </details>`;
+          })
+          .join("\n"),
     );
   }
+
+  const table =
+    "| Step | Model | Result | Cost |\n| --- | --- | --- | --- |\n" +
+    result.steps
+      .map((step) => {
+        const status = step.skipped
+          ? `skipped: ${step.skipped}`
+          : step.error
+            ? `failed: ${step.error.split("\n")[0].slice(0, 120)}`
+            : `${step.output.findings.length} ${step.output.findings.length === 1 ? "finding" : "findings"}`;
+        return `| ${step.name} | ${step.harness ? `${step.harness} ${step.model}` : "none"} | ${status.replace(/\|/g, "\\|")} | ${formatCost(step.cost_usd ?? null, step.tokens)} |`;
+      })
+      .join("\n");
+  const summaries = result.steps
+    .filter((step) => step.output?.summary)
+    .map((step) => `**${step.name}:** ${step.output.summary}`)
+    .join("\n\n");
+  lines.push(`<details><summary>Steps, cost and summaries</summary>\n\n${table}${summaries ? `\n\n${summaries}` : ""}\n\n</details>`);
 
   const footer = [`Commit ${sha.slice(0, 7)}`];
   if (links.runUrl) footer.push(`[run](${links.runUrl})`);

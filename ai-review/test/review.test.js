@@ -446,6 +446,33 @@ test("prices chat tokens from the step's own price, and leaves unknown models un
   assert.equal(review.formatCost(null, null), "n/a");
 });
 
+test("the comment leads with the verdict and folds the details away", () => {
+  const blocker = { ...finding({ title: "Drops events", severity: "blocker", file: "a.rb", line: 3 }), key: "k1", step: "correctness" };
+  const minor = { ...finding({ title: "Stale comment", severity: "minor", confidence: 0.9, file: "", line: null }), key: "k2", step: "rules" };
+  const comment = review.buildComment({
+    change: { head: "a".repeat(40) },
+    verdict: "changes_requested",
+    tier: 3,
+    human_review: true,
+    blocking: ["k1"],
+    reasons: ["Touches db/migrate."],
+    findings: [minor, blocker],
+    steps: [{ name: "correctness", harness: "claude", model: "m", cost_usd: 0.5, output: { findings: [blocker], summary: "One bug." } }],
+    cost_usd: 0.5,
+  });
+  assert.match(comment, /^<!-- ai-review -->\n\n## AI review: 🛑 Changes requested\n\n\*\*Tier 3\*\* · 2 findings \(1 blocker, 1 minor\)/);
+  // Blocking findings come first, with their details folded.
+  assert.match(comment, /1\. 🛑 \*\*Drops events\*\* · `a.rb:3`\n   <details><summary>Details<\/summary>/);
+  assert.match(comment, /2\. 🟡 \*\*Stale comment\*\* · whole PR/);
+  assert.match(comment, /<details><summary>Steps, cost and summaries<\/summary>[\s\S]*\| correctness \| claude m \| 1 finding \| \$0.50 \|[\s\S]*\*\*correctness:\*\* One bug\./);
+});
+
+test("a step's reason for a person is cut to its first sentence", () => {
+  const steps = [{ name: "rules", output: { needs_human: true, needs_human_reason: "It changes the nightly scrapers, e.g. FIS. Second sentence with more.", findings: [] } }];
+  const decision = review.decide({ risk: { tier: 0, reasons: [] }, steps, policy: review.DEFAULT_POLICY });
+  assert.deepEqual(decision.reasons, ["The rules step asks for a person: It changes the nightly scrapers, e.g. FIS."]);
+});
+
 test("the cost summary lists each step and the total", () => {
   const summary = review.costSummary({
     cost_usd: 0.02,
