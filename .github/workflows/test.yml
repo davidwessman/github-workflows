@@ -30,3 +30,6 @@ jobs:
         with:
           node-version: 24
       - run: node --test ai-review/test/*.test.js
+      # GitHub reports a broken action.yml only when a caller runs it.
+      - name: Check that the action manifests parse
+        run: python3 -c 'import sys, yaml; [yaml.safe_load(open(f)) for f in sys.argv[1:]]' ai-review/action.yml ci-results/action.yml

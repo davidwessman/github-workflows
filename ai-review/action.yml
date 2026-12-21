@@ -34,7 +34,7 @@ inputs:
     required: false
     default: ""
   chat_api_key:
-    description: Key for steps with the chat harness and `"api_key_env": "CHAT_API_KEY"`.
+    description: 'Key for steps with the chat harness that set "api_key_env" to "CHAT_API_KEY".'
     required: false
     default: ""
   claude_code_version:
