@@ -1,0 +1,69 @@
+name: AI review
+
+on:
+  workflow_call:
+    inputs:
+      policy:
+        description: "Path to the review policy (JSON) in the calling repository"
+        required: false
+        type: string
+        default: ".github/ai-review.json"
+      fail_on_blocking:
+        description: "Fail the check when a finding blocks"
+        required: false
+        type: boolean
+        default: false
+      timeout_minutes:
+        description: "Job timeout"
+        required: false
+        type: number
+        default: 30
+    secrets:
+      ANTHROPIC_API_KEY:
+        required: false
+      CLAUDE_CODE_OAUTH_TOKEN:
+        required: false
+      OPENAI_API_KEY:
+        required: false
+    outputs:
+      verdict:
+        description: "passed, changes_requested or incomplete"
+        value: ${{ jobs.review.outputs.verdict }}
+      tier:
+        description: "Risk tier, 0 (routine) to 3 (high risk)"
+        value: ${{ jobs.review.outputs.tier }}
+
+jobs:
+  review:
+    if: github.event_name == 'pull_request' && !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    permissions:
+      contents: read
+      pull-requests: write
+    # A new push replaces a review that is still running.
+    concurrency:
+      group: ai-review-${{ github.repository }}-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    outputs:
+      verdict: ${{ steps.review.outputs.verdict }}
+      tier: ${{ steps.review.outputs.tier }}
+    steps:
+      # Full history: the review counts past fixes and reverts per file.
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      # `$/` is this repository at the commit the caller pinned, so the action
+      # always matches this workflow's version.
+      - name: AI review
+        id: review
+        uses: $/ai-review
+        with:
+          policy: ${{ inputs.policy }}
+          fail_on_blocking: ${{ inputs.fail_on_blocking }}
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          openai_api_key: ${{ secrets.OPENAI_API_KEY }}

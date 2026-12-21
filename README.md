@@ -46,6 +46,135 @@ The workflow supports both `nodejs` and `node` as tool names in `.tool-versions`
 Dockerfile image tags with variant suffixes (e.g. `-alpine`, `-slim`) are preserved;
 only full `x.y.z` tags are updated.
 
+### `ai-review.yml`
+
+Reviews each pull request with AI models the repository picks per step, then
+lets plain code, not a model, set the verdict. It is built after
+[Fin's review agent](https://ideas.fin.ai/p/from-ai-code-review-to-pr-approval):
+gather everything first, run read-only review steps in parallel, decide in
+code, keep the result as JSON.
+
+What it does on each push to a pull request:
+
+1. Gathers the diff (lock files left out), the PR title and description, the
+   repository's instruction files (`AGENTS.md`, `CLAUDE.md`), the area rules
+   for the touched paths, and each touched file's commits from the last 12
+   months, counting fixes and reverts.
+2. Sets a risk tier in plain code: routine (only docs), small, needs a human
+   (over `max_lines`, or a file with many past fixes), or high risk (a path in
+   `high_risk`). A model can raise the tier, never lower it.
+3. Runs the review steps in parallel, each on its own harness and model. A
+   step with `passes` runs again on the first review to find what the first
+   pass missed.
+4. Blocks on findings at a `block_on` severity with at least `min_confidence`,
+   and creates or updates one comment with the verdict, tier, findings and
+   cost per step. Findings on changed lines also get an inline comment, once.
+   The full result is kept as an `ai-review-<pr>-<attempt>` artifact.
+
+It never approves a pull request.
+
+**Safety.** The policy, prompts, area rules and instruction files are read
+from the pull request's base commit, so a PR cannot loosen its own review,
+and a PR that changes any of them needs a human review (tier 2 or higher).
+The models run in a step that never gets the GitHub token, can only read
+files (Claude Code gets `Read`, `Grep` and `Glob`; Codex runs in its read-only
+sandbox), and get no other vendor's key. Any secret value from the
+environment that turns up in a model's answer is replaced before the result
+is saved or posted.
+
+**Models.** Each step names a `harness` and a `model`, so a team can review
+with a model family it does not write code with. Harnesses:
+
+- `claude`: Claude Code, with `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN`.
+  For Bedrock, Vertex or Foundry, use the composite action
+  (`davidwessman/github-workflows/ai-review@main`) in your own job after
+  signing in to the cloud, with `CLAUDE_CODE_USE_BEDROCK=1` (or `_VERTEX`,
+  `_FOUNDRY`) set.
+- `codex`: OpenAI's Codex CLI, with `OPENAI_API_KEY`. Leave `model` out to use
+  Codex's default.
+- `command`: any CLI that reads the prompt on stdin and prints JSON, such as
+  OpenCode or a gateway client: `"command": ["opencode", "run", "--model", "provider/model"]`.
+
+A step whose harness has no credentials tries its `fallback` list, and is
+skipped if none has any. Pull requests from forks and Dependabot get no
+secrets, so their steps are skipped.
+
+**Usage** — add `.github/workflows/ai-review.yml` to the repository:
+
+```yaml
+name: AI review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+jobs:
+  review:
+    uses: davidwessman/github-workflows/.github/workflows/ai-review.yml@main
+    permissions:
+      contents: read
+      pull-requests: write
+    secrets:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+```
+
+**Inputs** (all optional):
+
+| Input              | Type    | Default                  | Description |
+| ------------------ | ------- | ------------------------ | ----------- |
+| `policy`           | string  | `.github/ai-review.json` | Path to the review policy |
+| `fail_on_blocking` | boolean | `false`                  | Fail the check when a finding blocks |
+| `timeout_minutes`  | number  | `30`                     | Job timeout. Each step gets `step_timeout_minutes` (10) for all its passes |
+
+Secrets: `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `OPENAI_API_KEY`, all
+optional. Outputs: `verdict` (`passed`, `changes_requested` or `incomplete`)
+and `tier` (0 to 3).
+
+**Policy.** `.github/ai-review.json` in the calling repository; every key is
+optional and replaces the default in `ai-review/review.js`:
+
+```json
+{
+  "max_lines": 150,
+  "instructions": ["AGENTS.md", "CLAUDE.md"],
+  "high_risk": [{ "paths": ["db/migrate/**"], "reason": "Database change" }],
+  "rules": [{ "paths": ["app/models/**"], "file": ".github/review-rules/models.md" }],
+  "hotspot_fixes": 3,
+  "block_on": ["blocker"],
+  "min_confidence": 0.7,
+  "steps": [
+    { "name": "intent", "harness": "claude", "model": "claude-sonnet-5-5" },
+    {
+      "name": "correctness",
+      "harness": "codex",
+      "passes": 2,
+      "fallback": [{ "harness": "claude", "model": "claude-opus-5-5" }]
+    },
+    { "name": "rules", "harness": "claude", "model": "claude-sonnet-5-5" }
+  ]
+}
+```
+
+The built-in steps are `intent` (is the why stated, does the diff stay in
+scope), `correctness` (bugs) and `rules` (the repository's written rules);
+their prompts are in `ai-review/prompts/`. A step uses a prompt file from the
+repository instead with `"prompt": "path/in/repo.md"`; a step with any other
+name needs one.
+Steps can also set `max_budget_usd` (Claude only).
+
+**On a laptop.** The same review runs before pushing, uncommitted and
+untracked files included, with the `claude` and `codex` CLIs you are signed in
+to. It prints the comment and exits with 1 when a finding blocks, so it also
+works as a `pre-push` hook:
+
+```sh
+npx github:davidwessman/github-workflows --base origin/main
+npx github:davidwessman/github-workflows --steps correctness --json
+```
+
+The tests use a stand-in model: `node --test ai-review/test/*.test.js`.
+
 ### `comment-ci-results.yml`
 
 Reports test results on pull requests, as a replacement for Blinka. It downloads
