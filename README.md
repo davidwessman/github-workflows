@@ -85,6 +85,17 @@ files in their prompt, regular files only, so a symlink in a PR cannot pull
 in a file from outside the repository. Any secret value from the
 environment that turns up in a model's answer is replaced before the result
 is saved or posted.
+Claude Code runs with `--restricted`, so it loads no settings or hooks from
+the PR's `.claude/` folder and its file tools stay inside the checkout. Model
+text can't mention people or add raw HTML to a comment, and only the bot's
+own comments count as earlier reviews.
+
+The review runs on `pull_request`, never `pull_request_target`, so PRs from
+forks get no secrets and are skipped. A same-repository PR still runs the
+calling workflow from its own branch: protect `.github/` with CODEOWNERS and
+a required review if people who can push should not be able to change it,
+and pin this workflow to a commit SHA rather than `@main` in repositories you
+don't own.
 
 **Models.** Each step names a `harness` and a `model`, so a team can review
 with a model family it does not write code with. Harnesses:

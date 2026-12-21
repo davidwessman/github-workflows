@@ -312,7 +312,7 @@ test("in CI, reads config from the base commit, comments once, updates it later,
         listComments: () => issueComments,
         createComment: async ({ body }) => {
           calls.push("create");
-          issueComments.push({ id: 1, body });
+          issueComments.push({ id: 1, body, user: { login: "github-actions[bot]", type: "Bot" } });
         },
         updateComment: async ({ body }) => {
           calls.push("update");
@@ -323,7 +323,7 @@ test("in CI, reads config from the base commit, comments once, updates it later,
         listReviewComments: () => reviewComments,
         createReview: async ({ comments }) => {
           calls.push(`review:${comments.length}`);
-          reviewComments.push(...comments);
+          reviewComments.push(...comments.map((item) => ({ ...item, user: { login: "github-actions[bot]", type: "Bot" } })));
         },
       },
     },
@@ -339,7 +339,10 @@ test("in CI, reads config from the base commit, comments once, updates it later,
   };
   const context = { repo: { owner: "o", repo: "r" }, serverUrl: "https://github.com", runId: 1, payload: { pull_request: pullRequest } };
 
+  // A person quoting the marker doesn't make their comment the review's.
+  issueComments.push({ id: 99, body: "<!-- ai-review --> quoted", user: { login: "someone", type: "User" } });
   assert.equal(await review.isFirstReview({ github, context }), true);
+  issueComments.pop();
   await review.publish({ github, context, core, outFile, comment: true, failOnBlocking: true });
   assert.equal(await review.isFirstReview({ github, context }), false);
   await review.publish({ github, context, core, outFile, comment: true, failOnBlocking: true });
@@ -471,6 +474,21 @@ test("a step's reason for a person is cut to its first sentence", () => {
   const steps = [{ name: "rules", output: { needs_human: true, needs_human_reason: "It changes the nightly scrapers, e.g. FIS. Second sentence with more.", findings: [] } }];
   const decision = review.decide({ risk: { tier: 0, reasons: [] }, steps, policy: review.DEFAULT_POLICY });
   assert.deepEqual(decision.reasons, ["The rules step asks for a person: It changes the nightly scrapers, e.g. FIS."]);
+});
+
+test("model text can't mention people, add HTML or break out of file links", () => {
+  const output = review.normalizeOutput({
+    summary: "Ping @org/team <!-- ai-review -->",
+    needs_human: true,
+    needs_human_reason: "<img src=x>",
+    findings: [finding({ title: "Bad @dave", file: "a.rb)](https://evil.example)" }), finding({ file: "../../etc/passwd" })],
+  });
+  assert.equal(output.summary, "Ping @\u200borg/team &lt;!-- ai-review -->");
+  assert.equal(output.needs_human_reason, "&lt;img src=x>");
+  assert.equal(output.findings[0].title, "Bad @\u200bdave");
+  assert.equal(output.findings[0].file, "");
+  assert.equal(output.findings[1].file, "");
+  assert.equal(review.normalizeOutput({ findings: [finding()] }).findings[0].file, "app/models/event.rb");
 });
 
 test("the cost summary lists each step and the total", () => {
