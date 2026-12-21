@@ -5,7 +5,7 @@
   "properties": {
     "summary": {
       "type": "string",
-      "description": "Two or three sentences on what this step concluded."
+      "description": "One or two short sentences on what this step concluded."
     },
     "needs_human": {
       "type": "boolean",
@@ -13,7 +13,7 @@
     },
     "needs_human_reason": {
       "type": "string",
-      "description": "Why a person should review it. Empty when needs_human is false."
+      "description": "One short sentence on why a person should review it. Empty when needs_human is false."
     },
     "findings": {
       "type": "array",
@@ -30,9 +30,9 @@
             "description": "blocker: the change is wrong or unsafe to merge. major: should be fixed but is not wrong. minor: optional improvement."
           },
           "confidence": { "type": "number", "description": "0 to 1: how sure you are that this is a real problem." },
-          "title": { "type": "string", "description": "One short sentence." },
-          "explanation": { "type": "string", "description": "What goes wrong, when, and why. Point at the code that shows it." },
-          "suggestion": { "type": "string", "description": "How to fix it, or empty." }
+          "title": { "type": "string", "description": "What is wrong, in at most 12 plain words." },
+          "explanation": { "type": "string", "description": "At most three sentences: what triggers it, what goes wrong, and the code that shows it." },
+          "suggestion": { "type": "string", "description": "How to fix it in one sentence, or empty." }
         }
       }
     }
