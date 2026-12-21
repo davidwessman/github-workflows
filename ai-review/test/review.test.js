@@ -385,6 +385,12 @@ test("duplicate findings keep the most severe report", () => {
   assert.equal(decision.verdict, "changes_requested");
 });
 
+test("a change to the review's own rules is never routine", () => {
+  const risk = review.assessRisk({ files: [{ file: "CLAUDE.md", added: 1, deleted: 5 }], policy, history: [], configFiles: ["CLAUDE.md", ".github/ai-review.json"] });
+  assert.equal(risk.tier, 2);
+  assert.match(risk.reasons.at(-1), /review's own configuration: `CLAUDE.md`/);
+});
+
 test("a change to lock files only is not routine", () => {
   const risk = review.assessRisk({ files: [{ file: "Gemfile.lock", added: 2, deleted: 2 }], policy, history: [] });
   assert.equal(risk.tier, 1);

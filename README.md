@@ -74,7 +74,8 @@ What it does on each push to a pull request:
 It never approves a pull request.
 
 **Safety.** The policy, prompts, area rules and instruction files are read
-from the pull request's base commit, so a PR cannot loosen its own review.
+from the pull request's base commit, so a PR cannot loosen its own review,
+and a PR that changes any of them needs a human review (tier 2 or higher).
 The models run in a step that never gets the GitHub token, can only read
 files (Claude Code gets `Read`, `Grep` and `Glob`; Codex runs in its read-only
 sandbox), and get no other vendor's key. Any secret value from the

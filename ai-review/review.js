@@ -208,7 +208,7 @@ function summarizeHistory(commitsByFile, policy) {
 // ---------------------------------------------------------------------------
 // Risk and verdict
 
-function assessRisk({ files, policy, history }) {
+function assessRisk({ files, policy, history, configFiles = [] }) {
   const reasons = [];
   let tier = 1;
   const raise = (to, reason) => {
@@ -232,6 +232,12 @@ function assessRisk({ files, policy, history }) {
   }
   for (const entry of history.filter((entry) => entry.hotspot)) {
     raise(2, `\`${entry.file}\` had ${entry.fixes} fix or revert commits in the last ${policy.history_months} months.`);
+  }
+  // A change to the review's own policy, rules or instructions weakens every
+  // later review if it is wrong, so it is never routine.
+  const config = files.filter((file) => configFiles.includes(file.file));
+  if (config.length > 0) {
+    raise(2, `Changes the review's own configuration: ${config.map((file) => `\`${file.file}\``).join(", ")}.`);
   }
   for (const rule of policy.high_risk) {
     const touched = files.filter((file) => matchesAny(file.file, rule.paths));
@@ -664,7 +670,10 @@ async function review({ cwd, policyFile, base, head, title, body, env = process.
   const schema = JSON.parse(fs.readFileSync(path.join(__dirname, "schema.json"), "utf8"));
   const change = gatherChange({ cwd, base, head, title, body, local });
   const history = gatherHistory({ cwd, files: change.files, policy, base: change.base });
-  const risk = assessRisk({ files: change.files, policy, history });
+  const configFiles = [policyFile, ...policy.instructions, ...policy.rules.map((rule) => rule.file), ...policy.steps.map((step) => step.prompt)]
+    .filter(Boolean)
+    .map((file) => path.relative(cwd, path.resolve(cwd, file)));
+  const risk = assessRisk({ files: change.files, policy, history, configFiles });
 
   const instructions = policy.instructions
     .map((file) => ({ file, content: readRepoFile(cwd, file, configRef) }))
