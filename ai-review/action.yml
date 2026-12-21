@@ -29,6 +29,14 @@ inputs:
     description: OpenAI API key, for steps with the codex harness.
     required: false
     default: ""
+  mistral_api_key:
+    description: Mistral API key, for steps with the mistral harness (Mistral's EU-hosted API).
+    required: false
+    default: ""
+  chat_api_key:
+    description: Key for steps with the chat harness and `"api_key_env": "CHAT_API_KEY"`.
+    required: false
+    default: ""
   claude_code_version:
     description: Version of the Claude Code CLI to install.
     required: false
@@ -66,6 +74,7 @@ runs:
         ANTHROPIC_API_KEY: ${{ inputs.anthropic_api_key }}
         CLAUDE_CODE_OAUTH_TOKEN: ${{ inputs.claude_code_oauth_token }}
         OPENAI_API_KEY: ${{ inputs.openai_api_key }}
+        MISTRAL_API_KEY: ${{ inputs.mistral_api_key }}
         CLAUDE_CODE_VERSION: ${{ inputs.claude_code_version }}
         CODEX_VERSION: ${{ inputs.codex_version }}
       run: |
@@ -77,7 +86,9 @@ runs:
           packages+=("@openai/codex@$CODEX_VERSION")
         fi
         if [ ${#packages[@]} -eq 0 ]; then
-          echo "::warning::No model credentials were given, so every review step will be skipped."
+          if [ -z "$MISTRAL_API_KEY" ]; then
+            echo "::warning::No model credentials were given, so every review step will be skipped."
+          fi
           exit 0
         fi
         npm install --global --no-fund --no-audit "${packages[@]}"
@@ -105,6 +116,8 @@ runs:
         ANTHROPIC_API_KEY: ${{ inputs.anthropic_api_key }}
         CLAUDE_CODE_OAUTH_TOKEN: ${{ inputs.claude_code_oauth_token }}
         OPENAI_API_KEY: ${{ inputs.openai_api_key }}
+        MISTRAL_API_KEY: ${{ inputs.mistral_api_key }}
+        CHAT_API_KEY: ${{ inputs.chat_api_key }}
         AI_REVIEW_POLICY: ${{ inputs.policy }}
         AI_REVIEW_FIRST: ${{ steps.earlier.outputs.first }}
         AI_REVIEW_OUT: ${{ runner.temp }}/ai-review/result.json

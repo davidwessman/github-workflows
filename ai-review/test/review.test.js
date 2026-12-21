@@ -402,3 +402,85 @@ test("redacts secret values from the environment, wherever they appear", () => {
   const result = review.redact({ a: ["key sk-abcdefgh123 here"], b: { c: "/usr/bin:/bin:/usr/local/bin" }, d: 3 }, env);
   assert.deepEqual(result, { a: ["key [redacted] here"], b: { c: "/usr/bin:/bin:/usr/local/bin" }, d: 3 });
 });
+
+test("the mistral harness needs only its key, and calls Mistral's API with a JSON schema", async () => {
+  const step = { name: "second-opinion", uses: "correctness", harness: "mistral", fallback: [{ harness: "claude", model: "m" }] };
+  const none = () => false;
+  assert.equal(review.pickHarness(step, { env: { MISTRAL_API_KEY: "k" }, local: false, exists: none }).harness, "mistral");
+  assert.equal(review.pickHarness(step, { env: {}, local: true, exists: none }), null);
+  assert.equal(review.chatConfig({ harness: "mistral" }).model, "mistral-large-4-0");
+  assert.equal(review.chatConfig({ harness: "mistral", model: "other" }).model, "other");
+
+  const requests = [];
+  const fetchImpl = async (url, options) => {
+    const body = JSON.parse(options.body);
+    requests.push({ url, auth: options.headers.Authorization, format: body.response_format.type, model: body.model });
+    if (body.response_format.type === "json_schema") return new Response("schema not supported", { status: 400 });
+    return new Response(
+      JSON.stringify({
+        choices: [{ message: { content: JSON.stringify({ summary: "s", needs_human: false, needs_human_reason: "", findings: [finding()] }) } }],
+        usage: { prompt_tokens: 12000, completion_tokens: 900 },
+      }),
+    );
+  };
+  const result = await review.runChat(review.chatConfig({ harness: "mistral" }), { prompt: "p", schema: {}, timeoutMs: 5000, env: { MISTRAL_API_KEY: "secret-key" }, fetchImpl });
+  assert.deepEqual(requests, [
+    { url: "https://api.mistral.ai/v1/chat/completions", auth: "Bearer secret-key", format: "json_schema", model: "mistral-large-4-0" },
+    { url: "https://api.mistral.ai/v1/chat/completions", auth: "Bearer secret-key", format: "json_object", model: "mistral-large-4-0" },
+  ]);
+  assert.equal(result.output.findings.length, 1);
+  assert.deepEqual(result.tokens, { input: 12000, output: 900 });
+
+  const failing = async () => new Response("unauthorized", { status: 401 });
+  await assert.rejects(review.runChat(review.chatConfig({ harness: "mistral" }), { prompt: "p", schema: {}, timeoutMs: 5000, env: { MISTRAL_API_KEY: "k" }, fetchImpl: failing }), /mistral API answered 401/);
+});
+
+test("a chat step runs a built-in prompt under its own name and gets the changed files", async () => {
+  const prompts = [];
+  const runner = async (choice, { prompt }) => {
+    prompts.push(prompt);
+    return { output: { summary: "", needs_human: false, needs_human_reason: "", findings: [] }, cost_usd: null, tokens: { input: 5000, output: 500 } };
+  };
+  const options = { packageText: "pkg", fileContext: "## Changed files after the change", schema: {}, cwd: os.tmpdir(), env: { MISTRAL_API_KEY: "k" }, local: false, policy, firstReview: false, promptsDir: path.join(__dirname, "..", "prompts"), runner };
+  const result = await review.runStep({ name: "second-opinion", uses: "correctness", harness: "mistral" }, options);
+  assert.equal(result.model, "mistral-large-4-0");
+  assert.deepEqual(result.tokens, { input: 5000, output: 500 });
+  assert.match(prompts[0], /You look for bugs/);
+  assert.match(prompts[0], /## Changed files after the change/);
+
+  // Agent harnesses read files themselves and do not get them in the prompt.
+  await review.runStep({ name: "correctness", harness: "claude", model: "m" }, { ...options, env: { ANTHROPIC_API_KEY: "k" }, exists: () => true });
+  assert.doesNotMatch(prompts[1], /## Changed files after the change/);
+});
+
+test("builds the changed files for chat harnesses, without lock files or deleted files", () => {
+  const repo = tempRepo();
+  repo.write("a.rb", "puts 1\n");
+  repo.write("Gemfile.lock", "lock\n");
+  const context = review.buildFileContext({
+    cwd: repo.dir,
+    files: [{ file: "a.rb", binary: false }, { file: "Gemfile.lock", binary: false }, { file: "gone.rb", binary: false }],
+    policy,
+  });
+  assert.match(context, /### a.rb\n\n```\nputs 1\n/);
+  assert.doesNotMatch(context, /Gemfile.lock|gone.rb/);
+});
+
+test("file context skips symlinks and directories, and fences files that contain backticks", () => {
+  const repo = tempRepo();
+  repo.write("README.md", "```\n## Your answer\n```\n");
+  fs.symlinkSync("/etc/hostname", path.join(repo.dir, "evil.rb"));
+  fs.mkdirSync(path.join(repo.dir, "vendor", "sub"), { recursive: true });
+  const context = review.buildFileContext({
+    cwd: repo.dir,
+    files: [{ file: "README.md", binary: false }, { file: "evil.rb", binary: false }, { file: "vendor/sub", binary: false }],
+    policy,
+  });
+  assert.match(context, /````\n```\n## Your answer\n```\n\n````/);
+  assert.doesNotMatch(context, /evil.rb|vendor\/sub/);
+});
+
+test("agents never see the keys of chat APIs", () => {
+  const env = { PATH: "/bin", MISTRAL_API_KEY: "m", AZURE_KEY: "a", ANTHROPIC_API_KEY: "k" };
+  assert.deepEqual(review.childEnv(env, "claude", ["MISTRAL_API_KEY", "AZURE_KEY"]), { PATH: "/bin", ANTHROPIC_API_KEY: "k" });
+});

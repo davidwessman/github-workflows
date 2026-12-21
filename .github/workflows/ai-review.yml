@@ -25,6 +25,10 @@ on:
         required: false
       OPENAI_API_KEY:
         required: false
+      MISTRAL_API_KEY:
+        required: false
+      CHAT_API_KEY:
+        required: false
     outputs:
       verdict:
         description: "passed, changes_requested or incomplete"
@@ -67,3 +71,5 @@ jobs:
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           openai_api_key: ${{ secrets.OPENAI_API_KEY }}
+          mistral_api_key: ${{ secrets.MISTRAL_API_KEY }}
+          chat_api_key: ${{ secrets.CHAT_API_KEY }}
