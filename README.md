@@ -70,6 +70,8 @@ What it does on each push to a pull request:
    and creates or updates one comment with the verdict, tier, findings and
    cost per step. Findings on changed lines also get an inline comment, once.
    The full result is kept as an `ai-review-<pr>-<attempt>` artifact.
+   The job summary shows each step's cost and tokens, so every run's spend
+   stays with its logs.
 
 It never approves a pull request.
 
@@ -176,6 +178,12 @@ prompt with `"uses"`, for example a second bug hunt on another model:
 `{ "name": "second-opinion", "uses": "correctness", "harness": "mistral" }`. A
 step with any other name needs one of the two.
 Steps can also set `max_budget_usd` (Claude only).
+
+**Cost.** Claude reports its own cost. For API harnesses, the review counts
+tokens and prices them from a list price in `review.js` (`mistral-large-4-0`
+for now). A step or fallback on another model sets its own price in USD per
+million tokens, `"price": { "input": 0.7, "output": 2.1 }`; without one, the
+comment shows tokens only. Codex reports neither.
 
 **On a laptop.** The same review runs before pushing, uncommitted and
 untracked files included, with the `claude` and `codex` CLIs you are signed in

@@ -430,9 +430,34 @@ test("the mistral harness needs only its key, and calls Mistral's API with a JSO
   ]);
   assert.equal(result.output.findings.length, 1);
   assert.deepEqual(result.tokens, { input: 12000, output: 900 });
+  // 12k in at $0.7/M and 900 out at $2.1/M.
+  assert.ok(Math.abs(result.cost_usd - 0.01029) < 1e-9);
 
   const failing = async () => new Response("unauthorized", { status: 401 });
   await assert.rejects(review.runChat(review.chatConfig({ harness: "mistral" }), { prompt: "p", schema: {}, timeoutMs: 5000, env: { MISTRAL_API_KEY: "k" }, fetchImpl: failing }), /mistral API answered 401/);
+});
+
+test("prices chat tokens from the step's own price, and leaves unknown models unpriced", () => {
+  assert.equal(review.costFromTokens({ input: 2e6, output: 1e6 }, { input: 1, output: 3 }), 5);
+  assert.equal(review.costFromTokens({ input: 1, output: 1 }, null), null);
+  assert.equal(review.formatCost(0.0123, { input: 31000, output: 2100 }), "$0.012 (31k in, 2k out tokens)");
+  assert.equal(review.formatCost(1.234, null), "$1.23");
+  assert.equal(review.formatCost(null, { input: 500, output: 20 }), "500 in, 20 out tokens");
+  assert.equal(review.formatCost(null, null), "n/a");
+});
+
+test("the cost summary lists each step and the total", () => {
+  const summary = review.costSummary({
+    cost_usd: 0.02,
+    tokens: { input: 40000, output: 3000 },
+    steps: [
+      { name: "intent", harness: "mistral", model: "mistral-large-4-0", cost_usd: 0.02, tokens: { input: 40000, output: 3000 }, output: {} },
+      { name: "correctness", skipped: "No credentials for claude." },
+    ],
+  });
+  assert.match(summary, /\| intent \| mistral mistral-large-4-0 \| ran \| \$0\.02 \(40k in, 3k out tokens\) \|/);
+  assert.match(summary, /\| correctness \| none \| skipped \| n\/a \|/);
+  assert.match(summary, /\*\*Total\*\*/);
 });
 
 test("a chat step runs a built-in prompt under its own name and gets the changed files", async () => {
