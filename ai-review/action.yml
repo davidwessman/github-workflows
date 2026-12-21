@@ -33,6 +33,10 @@ inputs:
     description: Mistral API key, for steps with the mistral harness (Mistral's EU-hosted API).
     required: false
     default: ""
+  chat_api_key:
+    description: Key for steps with the chat harness and `"api_key_env": "CHAT_API_KEY"`.
+    required: false
+    default: ""
   claude_code_version:
     description: Version of the Claude Code CLI to install.
     required: false
@@ -113,6 +117,7 @@ runs:
         CLAUDE_CODE_OAUTH_TOKEN: ${{ inputs.claude_code_oauth_token }}
         OPENAI_API_KEY: ${{ inputs.openai_api_key }}
         MISTRAL_API_KEY: ${{ inputs.mistral_api_key }}
+        CHAT_API_KEY: ${{ inputs.chat_api_key }}
         AI_REVIEW_POLICY: ${{ inputs.policy }}
         AI_REVIEW_FIRST: ${{ steps.earlier.outputs.first }}
         AI_REVIEW_OUT: ${{ runner.temp }}/ai-review/result.json

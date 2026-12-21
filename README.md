@@ -78,7 +78,9 @@ from the pull request's base commit, so a PR cannot loosen its own review,
 and a PR that changes any of them needs a human review (tier 2 or higher).
 The models run in a step that never gets the GitHub token, can only read
 files (Claude Code gets `Read`, `Grep` and `Glob`; Codex runs in its read-only
-sandbox), and get no other vendor's key. Any secret value from the
+sandbox), and get no other vendor's key. Chat harnesses get the changed
+files in their prompt, regular files only, so a symlink in a PR cannot pull
+in a file from outside the repository. Any secret value from the
 environment that turns up in a model's answer is replaced before the result
 is saved or posted.
 
@@ -98,7 +100,9 @@ with a model family it does not write code with. Harnesses:
   changed files in full (up to about 150,000 characters) next to the diff.
 - `chat`: any OpenAI-compatible chat API, set with `base_url` and
   `api_key_env` (the name of the environment variable that holds the key),
-  for example a model hosted in your own cloud. Works like `mistral`.
+  for example a model hosted in your own cloud. Works like `mistral`. Through
+  the reusable workflow, pass the key as the `CHAT_API_KEY` secret and set
+  `"api_key_env": "CHAT_API_KEY"`.
 - `command`: any CLI that reads the prompt on stdin and prints JSON, such as
   OpenCode or a gateway client: `"command": ["opencode", "run", "--model", "provider/model"]`.
 
@@ -136,7 +140,7 @@ jobs:
 | `timeout_minutes`  | number  | `30`                     | Job timeout. Each step gets `step_timeout_minutes` (10) for all its passes |
 
 Secrets: `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `OPENAI_API_KEY`,
-`MISTRAL_API_KEY`, all optional. Outputs: `verdict` (`passed`, `changes_requested` or `incomplete`)
+`MISTRAL_API_KEY`, `CHAT_API_KEY`, all optional. Outputs: `verdict` (`passed`, `changes_requested` or `incomplete`)
 and `tier` (0 to 3).
 
 **Policy.** `.github/ai-review.json` in the calling repository; every key is

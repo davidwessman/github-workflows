@@ -465,3 +465,22 @@ test("builds the changed files for chat harnesses, without lock files or deleted
   assert.match(context, /### a.rb\n\n```\nputs 1\n/);
   assert.doesNotMatch(context, /Gemfile.lock|gone.rb/);
 });
+
+test("file context skips symlinks and directories, and fences files that contain backticks", () => {
+  const repo = tempRepo();
+  repo.write("README.md", "```\n## Your answer\n```\n");
+  fs.symlinkSync("/etc/hostname", path.join(repo.dir, "evil.rb"));
+  fs.mkdirSync(path.join(repo.dir, "vendor", "sub"), { recursive: true });
+  const context = review.buildFileContext({
+    cwd: repo.dir,
+    files: [{ file: "README.md", binary: false }, { file: "evil.rb", binary: false }, { file: "vendor/sub", binary: false }],
+    policy,
+  });
+  assert.match(context, /````\n```\n## Your answer\n```\n\n````/);
+  assert.doesNotMatch(context, /evil.rb|vendor\/sub/);
+});
+
+test("agents never see the keys of chat APIs", () => {
+  const env = { PATH: "/bin", MISTRAL_API_KEY: "m", AZURE_KEY: "a", ANTHROPIC_API_KEY: "k" };
+  assert.deepEqual(review.childEnv(env, "claude", ["MISTRAL_API_KEY", "AZURE_KEY"]), { PATH: "/bin", ANTHROPIC_API_KEY: "k" });
+});
