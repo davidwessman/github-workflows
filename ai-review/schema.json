@@ -1,0 +1,40 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["summary", "needs_human", "needs_human_reason", "findings"],
+  "properties": {
+    "summary": {
+      "type": "string",
+      "description": "Two or three sentences on what this step concluded."
+    },
+    "needs_human": {
+      "type": "boolean",
+      "description": "True when a person should review this change whatever the findings, for example because it is risky in a way tests cannot show."
+    },
+    "needs_human_reason": {
+      "type": "string",
+      "description": "Why a person should review it. Empty when needs_human is false."
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["file", "line", "severity", "confidence", "title", "explanation", "suggestion"],
+        "properties": {
+          "file": { "type": "string", "description": "Path relative to the repository root, or empty for the PR as a whole." },
+          "line": { "type": ["integer", "null"], "description": "Line in the new version of the file, or null." },
+          "severity": {
+            "type": "string",
+            "enum": ["blocker", "major", "minor"],
+            "description": "blocker: the change is wrong or unsafe to merge. major: should be fixed but is not wrong. minor: optional improvement."
+          },
+          "confidence": { "type": "number", "description": "0 to 1: how sure you are that this is a real problem." },
+          "title": { "type": "string", "description": "One short sentence." },
+          "explanation": { "type": "string", "description": "What goes wrong, when, and why. Point at the code that shows it." },
+          "suggestion": { "type": "string", "description": "How to fix it, or empty." }
+        }
+      }
+    }
+  }
+}

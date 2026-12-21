@@ -1,0 +1,124 @@
+name: AI review
+description: >
+  Reviews a pull request with the models a repository chooses per step,
+  sets the verdict and risk tier in plain code, and creates or updates one
+  pull request comment, with inline comments on changed lines.
+
+inputs:
+  policy:
+    description: Path to the repository's review policy (JSON), relative to the checkout.
+    required: false
+    default: .github/ai-review.json
+  fail_on_blocking:
+    description: Fail the job when a finding blocks.
+    required: false
+    default: "false"
+  comment:
+    description: Comment on the pull request. The job summary is always written.
+    required: false
+    default: "true"
+  anthropic_api_key:
+    description: Claude API key, for steps with the claude harness.
+    required: false
+    default: ""
+  claude_code_oauth_token:
+    description: Claude subscription token from `claude setup-token`, instead of an API key.
+    required: false
+    default: ""
+  openai_api_key:
+    description: OpenAI API key, for steps with the codex harness.
+    required: false
+    default: ""
+  claude_code_version:
+    description: Version of the Claude Code CLI to install.
+    required: false
+    default: "2.1.353"
+  codex_version:
+    description: Version of the Codex CLI to install.
+    required: false
+    default: "0.179.0"
+  github_token:
+    description: Token used to write the comments.
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  verdict:
+    description: passed, changes_requested or incomplete.
+    value: ${{ steps.review.outputs.verdict }}
+  tier:
+    description: Risk tier, 0 (routine) to 3 (high risk).
+    value: ${{ steps.review.outputs.tier }}
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v7.2.0
+      with:
+        node-version: 24
+
+    # Installs only the CLIs that have credentials. Claude on Bedrock, Vertex
+    # or Foundry counts too: set CLAUDE_CODE_USE_BEDROCK (or _VERTEX, _FOUNDRY)
+    # and the cloud credentials in the job's environment before this action.
+    - name: Install model CLIs
+      shell: bash
+      env:
+        ANTHROPIC_API_KEY: ${{ inputs.anthropic_api_key }}
+        CLAUDE_CODE_OAUTH_TOKEN: ${{ inputs.claude_code_oauth_token }}
+        OPENAI_API_KEY: ${{ inputs.openai_api_key }}
+        CLAUDE_CODE_VERSION: ${{ inputs.claude_code_version }}
+        CODEX_VERSION: ${{ inputs.codex_version }}
+      run: |
+        packages=()
+        if [ -n "$ANTHROPIC_API_KEY$CLAUDE_CODE_OAUTH_TOKEN$CLAUDE_CODE_USE_BEDROCK$CLAUDE_CODE_USE_VERTEX$CLAUDE_CODE_USE_FOUNDRY" ]; then
+          packages+=("@anthropic-ai/claude-code@$CLAUDE_CODE_VERSION")
+        fi
+        if [ -n "$OPENAI_API_KEY" ]; then
+          packages+=("@openai/codex@$CODEX_VERSION")
+        fi
+        if [ ${#packages[@]} -eq 0 ]; then
+          echo "::warning::No model credentials were given, so every review step will be skipped."
+          exit 0
+        fi
+        npm install --global --no-fund --no-audit "${packages[@]}"
+        if [ -n "$OPENAI_API_KEY" ]; then
+          printenv OPENAI_API_KEY | codex login --with-api-key
+        fi
+
+    - name: Review
+      id: review
+      uses: actions/github-script@v9.0.0
+      env:
+        AI_REVIEW_ACTION_PATH: ${{ github.action_path }}
+        AI_REVIEW_POLICY: ${{ inputs.policy }}
+        AI_REVIEW_OUT: ${{ runner.temp }}/ai-review/result.json
+        AI_REVIEW_COMMENT: ${{ inputs.comment }}
+        AI_REVIEW_FAIL_ON_BLOCKING: ${{ inputs.fail_on_blocking }}
+        ANTHROPIC_API_KEY: ${{ inputs.anthropic_api_key }}
+        CLAUDE_CODE_OAUTH_TOKEN: ${{ inputs.claude_code_oauth_token }}
+        OPENAI_API_KEY: ${{ inputs.openai_api_key }}
+      with:
+        github-token: ${{ inputs.github_token }}
+        script: |
+          const path = require("path");
+          const ai = require(path.join(process.env.AI_REVIEW_ACTION_PATH, "review.js"));
+          const cwd = process.env.GITHUB_WORKSPACE;
+          await ai.run({
+            github,
+            context,
+            core,
+            cwd,
+            policyFile: path.resolve(cwd, process.env.AI_REVIEW_POLICY),
+            outFile: process.env.AI_REVIEW_OUT,
+            comment: process.env.AI_REVIEW_COMMENT !== "false",
+            failOnBlocking: process.env.AI_REVIEW_FAIL_ON_BLOCKING === "true",
+          });
+
+    # Kept for audits, cost tracking and replaying past reviews.
+    - name: Keep the review result
+      if: ${{ !cancelled() }}
+      uses: actions/upload-artifact@v7.0.2
+      with:
+        name: ai-review-${{ github.event.pull_request.number }}-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/ai-review/result.json
+        if-no-files-found: ignore

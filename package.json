@@ -1,0 +1,14 @@
+{
+  "name": "davidwessman-github-workflows",
+  "private": true,
+  "description": "Shared GitHub Actions workflows. The ai-review command runs the pull request review on a laptop.",
+  "bin": {
+    "ai-review": "ai-review/review.js"
+  },
+  "scripts": {
+    "test": "node --test ci-results/test/*.test.js ai-review/test/*.test.js"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}
