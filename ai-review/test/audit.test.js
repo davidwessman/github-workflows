@@ -18,7 +18,7 @@ function decisionComment(humanReview, sha = "b") {
     blocking: [],
     steps: [],
     human_review: humanReview,
-    human_review_reasons: humanReview ? ["Tier 2: see the reasons above."] : [],
+    human_review_reasons: humanReview ? ["Medium risk: see why above."] : [],
     cost_usd: 0.02,
   });
   return { user: bot, body };

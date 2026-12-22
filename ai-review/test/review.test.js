@@ -263,7 +263,7 @@ test("reviews a branch end to end with a stand-in model", async () => {
 
   const comment = review.buildComment(result, { server: "https://github.com", repo: "o/r", runUrl: "https://github.com/o/r/actions/runs/1" });
   assert.match(comment, /Changes requested/);
-  assert.match(comment, /Tier 3/);
+  assert.match(comment, /High risk/);
   assert.match(comment, /\[`app\/models\/event.rb:2`\]\(https:\/\/github.com\/o\/r\/blob\/[0-9a-f]{40}\/app\/models\/event.rb#L2\)/);
   assert.match(comment, /\| rules \| none \| skipped: No credentials for codex. \| n\/a \|/);
 });
@@ -490,7 +490,7 @@ test("the comment leads with the verdict and folds the details away", () => {
     steps: [{ name: "correctness", harness: "claude", model: "m", cost_usd: 0.5, output: { findings: [blocker], summary: "One bug." } }],
     cost_usd: 0.5,
   });
-  assert.match(comment, /^<!-- ai-review -->\n\n## AI review: 🛑 Changes requested\n\n\*\*Tier 3\*\* · 2 findings \(1 blocker, 1 minor\)/);
+  assert.match(comment, /^<!-- ai-review -->\n\n## AI review: 🛑 Changes requested\n\n\*\*High risk\*\* · 2 findings \(1 blocker, 1 minor\)/);
   // Blocking findings come first, with their details folded.
   assert.match(comment, /1\. 🛑 \*\*Drops events\*\* · `a.rb:3`\n   <details><summary>Details<\/summary>/);
   assert.match(comment, /2\. 🟡 \*\*Stale comment\*\* · whole PR/);

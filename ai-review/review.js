@@ -112,12 +112,9 @@ function chatConfig(choice) {
 }
 
 const SEVERITY_ORDER = { blocker: 0, major: 1, minor: 2 };
-const TIER_LABELS = [
-  "Tier 0: routine",
-  "Tier 1: small and low risk",
-  "Tier 2: needs a human review",
-  "Tier 3: high risk, needs a careful human review",
-];
+// What people read in the comment. The numbers stay in config and outputs.
+const RISK_LABELS = ["Routine", "Low risk", "Medium risk", "High risk"];
+const riskLabel = (tier) => RISK_LABELS[tier] ?? `Risk ${tier}`;
 
 // ---------------------------------------------------------------------------
 // Policy
@@ -354,7 +351,7 @@ function decide({ risk, steps, policy }) {
   // now: it is recorded with each review, so it can be compared later with
   // what people found, but it does not block or allow a merge.
   const humanReasons = [];
-  if (tier >= 2) humanReasons.push(`Tier ${tier}: see the reasons above.`);
+  if (tier >= 2) humanReasons.push(`${riskLabel(tier)}: see why above.`);
   if (blocking.length > 0) humanReasons.push("A finding blocks: a person should check the fix.");
   if (verdict === "incomplete") humanReasons.push("A review step failed, so the review is incomplete.");
 
@@ -1004,13 +1001,13 @@ function buildComment(result, links = {}) {
 
   const lines = [MARKER, `## AI review: ${headline(result)}`];
   lines.push(
-    [`**Tier ${result.tier}**`, shown.length > 0 ? `${shown.length} ${shown.length === 1 ? "finding" : "findings"} (${counts.join(", ")})` : "no findings"].join(" · "),
+    [`**${riskLabel(result.tier)}**`, shown.length > 0 ? `${shown.length} ${shown.length === 1 ? "finding" : "findings"} (${counts.join(", ")})` : "no findings"].join(" · "),
   );
   if (result.verdict === "changes_requested") lines.push("Fix the 🛑 findings, or reply to say why they are wrong.");
   if (result.verdict === "incomplete") lines.push("Some steps did not run. See the details at the bottom.");
 
   if (result.reasons.length > 0) {
-    lines.push(`**Why tier ${result.tier}**\n${result.reasons.map((reason) => `- ${reason}`).join("\n")}`);
+    lines.push(`**Why ${riskLabel(result.tier).toLowerCase()}**\n${result.reasons.map((reason) => `- ${reason}`).join("\n")}`);
   }
 
   lines.push(
@@ -1283,6 +1280,7 @@ if (require.main === module) {
 }
 
 module.exports = {
+  riskLabel,
   DEFAULT_POLICY,
   assessRisk,
   buildComment,

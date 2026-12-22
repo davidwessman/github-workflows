@@ -60,9 +60,10 @@ What it does on each push to a pull request:
    repository's instruction files (`AGENTS.md`, `CLAUDE.md`), the area rules
    for the touched paths, and each touched file's commits from the last 12
    months, counting fixes and reverts.
-2. Sets a risk tier in plain code: routine (only docs), small, needs a human
-   (over `max_lines`, or a file with many past fixes), or high risk (a path in
-   `high_risk`). A model can raise the tier, never lower it.
+2. Sets a risk level in plain code, shown in the comment as a label:
+   Routine (only docs), Low risk (small), Medium risk (over `max_lines`, a file
+   with many past fixes, or code without tests) or High risk (a path in
+   `high_risk`). A model can raise it, never lower it.
 3. Runs the review steps in parallel, each on its own harness and model. A
    step with `passes` runs again on the first review to find what the first
    pass missed.
@@ -143,7 +144,7 @@ jobs:
 
 Secrets: `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `OPENAI_API_KEY`,
 `MISTRAL_API_KEY`, `CHAT_API_KEY`, all optional. Outputs: `verdict` (`passed`, `changes_requested` or `incomplete`)
-and `tier` (0 to 3).
+and `tier`, the risk level as a number: 0 Routine, 1 Low, 2 Medium, 3 High.
 
 **Policy.** `.github/ai-review.json` in the calling repository; every key is
 optional and replaces the default in `ai-review/review.js`:
@@ -192,7 +193,7 @@ comment shows tokens only. Codex reports neither.
 needs to look at the PR. Plain rules set it, and the models can only add to
 it, never remove it. A person is needed when any of these is true:
 
-- The tier is 2 or higher. That covers risky paths, size, hotspots, changes
+- The risk is Medium or High. That covers risky paths, size, hotspots, changes
   to the review's own config, a model asking for a person, and code changed
   without any test changed (`tests` in the policy lists what counts as a test).
 - A finding blocks.
