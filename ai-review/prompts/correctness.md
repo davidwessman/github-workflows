@@ -14,7 +14,12 @@ Do not report:
 - problems that existed before this change and that it does not make worse
 - situations that cannot happen given how the code is called
 
-Use `blocker` only for a bug that would reach users or corrupt data. Set
+Use `blocker` for a bug that would reach users or corrupt data: if you can
+name an input for which the changed code gives a user a wrong result (a wrong
+date, a missing or extra item, a failed request), it is a blocker, even when
+that input is rare. A refactor that is meant to keep behavior but changes it
+for some input is a blocker. Use `major` for real problems that users would
+not see, such as a missing index or a confusing error. Set
 `confidence` honestly: below 0.5 means you suspect it but could not confirm it
 in the code.
 
