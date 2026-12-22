@@ -288,12 +288,35 @@ function findingKey(finding) {
   return crypto.createHash("sha256").update(source).digest("hex").slice(0, 12);
 }
 
+// Two steps often report one problem in different words. Reports on the
+// same file and line count as one; so do identical reports on the PR as a
+// whole.
+function sameProblem(a, b) {
+  if (a.file && a.line != null) return a.file === b.file && a.line === b.line;
+  return a.key === b.key;
+}
+
 function decide({ risk, steps, policy }) {
-  const findings = steps
-    .flatMap((step) => (step.output?.findings || []).map((finding) => ({ ...finding, step: step.name, key: findingKey(finding) })))
-    .sort((a, b) => SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity] || b.confidence - a.confidence)
-    // Two steps can report the same problem; keep the most severe report.
-    .filter((finding, index, all) => all.findIndex((other) => other.key === finding.key) === index);
+  const sorted = steps
+    .flatMap((step) => {
+      const cap = SEVERITY_ORDER[step.max_severity];
+      return (step.output?.findings || []).map((finding) => ({
+        ...finding,
+        // A step can be capped, e.g. so a style or intent step never blocks.
+        severity: cap !== undefined && SEVERITY_ORDER[finding.severity] < cap ? step.max_severity : finding.severity,
+        step: step.name,
+        key: findingKey(finding),
+      }));
+    })
+    .sort((a, b) => SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity] || b.confidence - a.confidence);
+  // Keep the most severe report of each problem, and name the other steps that
+  // found it.
+  const findings = [];
+  for (const finding of sorted) {
+    const kept = findings.find((other) => sameProblem(other, finding));
+    if (!kept) findings.push({ ...finding, also: [] });
+    else if (kept.step !== finding.step && !kept.also.includes(finding.step)) kept.also.push(finding.step);
+  }
 
   const blocking = findings.filter(
     (finding) => policy.block_on.includes(finding.severity) && finding.confidence >= policy.min_confidence,
@@ -634,7 +657,7 @@ async function runStep(step, { packageText, fileContext = "", chatKeys = [], sch
   const deadline = now() + (policy.step_timeout_minutes || 10) * 60000;
   const merged = { summary: "", needs_human: false, needs_human_reason: "", findings: [] };
   const chat = chatConfig(choice);
-  const base = { ...label, harness: choice.harness, model: (chat ? chat.model : choice.model) || "default" };
+  const base = { ...label, harness: choice.harness, model: (chat ? chat.model : choice.model) || "default", ...(step.max_severity ? { max_severity: step.max_severity } : {}) };
   let cost = null;
   let tokens = null;
   let completed = 0;
@@ -947,7 +970,7 @@ function buildComment(result, links = {}) {
             const detail = [
               finding.explanation,
               finding.suggestion && `**Fix:** ${finding.suggestion}`,
-              `<sub>${finding.severity}${blocking.has(finding.key) ? ", blocking" : ""} · ${finding.step} · confidence ${finding.confidence.toFixed(1)}</sub>`,
+              `<sub>${finding.severity}${blocking.has(finding.key) ? ", blocking" : ""} · ${[finding.step, ...(finding.also || [])].join(" + ")} · confidence ${finding.confidence.toFixed(1)}</sub>`,
             ]
               .filter(Boolean)
               .join("\n\n");

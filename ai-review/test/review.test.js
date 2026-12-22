@@ -473,6 +473,25 @@ test("a step's reason for a person is cut to its first sentence", () => {
   assert.deepEqual(decision.reasons, ["The rules step asks for a person: It changes the nightly scrapers, e.g. FIS."]);
 });
 
+test("reports of the same line from two steps count once, at the higher severity", () => {
+  const steps = [
+    { name: "rules", output: { findings: [finding({ title: "Rate limit after auth", severity: "blocker", line: 9 })] } },
+    { name: "second-opinion", output: { findings: [finding({ title: "Guesses are not counted", severity: "major", line: 9 }), finding({ title: "Other", severity: "major", line: 12 })] } },
+  ];
+  const decision = review.decide({ risk: { tier: 0, reasons: [] }, steps, policy: review.DEFAULT_POLICY });
+  assert.deepEqual(decision.findings.map((f) => [f.title, f.severity, f.step, f.also]), [
+    ["Rate limit after auth", "blocker", "rules", ["second-opinion"]],
+    ["Other", "major", "second-opinion", []],
+  ]);
+});
+
+test("a step with max_severity can't block", () => {
+  const steps = [{ name: "intent", max_severity: "minor", output: { findings: [finding({ severity: "blocker", file: "", line: null })] } }];
+  const decision = review.decide({ risk: { tier: 0, reasons: [] }, steps, policy: review.DEFAULT_POLICY });
+  assert.equal(decision.findings[0].severity, "minor");
+  assert.equal(decision.verdict, "passed");
+});
+
 test("the cost summary lists each step and the total", () => {
   const summary = review.costSummary({
     cost_usd: 0.02,
