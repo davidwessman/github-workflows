@@ -43,6 +43,9 @@ const DEFAULT_POLICY = {
   ],
   // A change that touches only these files is routine (tier 0).
   routine: ["**/*.md", "docs/**"],
+  // Test files. A change to other code that changes none of these needs a
+  // person, since nothing shows the new behavior was checked.
+  tests: ["test/**", "tests/**", "spec/**", "**/__tests__/**", "**/*.test.*", "**/*.spec.*", "**/*_test.*", "**/*_spec.*", "**/test_*.*"],
   // Instruction files given to every step, when they exist.
   instructions: ["AGENTS.md", "CLAUDE.md"],
   // [{ paths: [glob], reason: "" }]: a change touching these needs a person.
@@ -273,6 +276,14 @@ function assessRisk({ files, policy, history, configFiles = [] }) {
   if (config.length > 0) {
     raise(2, `Changes the review's own configuration: ${config.map((file) => `\`${file.file}\``).join(", ")}.`);
   }
+  const tests = policy.tests || [];
+  const code = counted.filter(
+    (file) => file.added > 0 && !matchesAny(file.file, policy.routine) && !matchesAny(file.file, tests) && !configFiles.includes(file.file),
+  );
+  if (tests.length > 0 && code.length > 0 && !files.some((file) => matchesAny(file.file, tests))) {
+    const names = code.slice(0, 3).map((file) => `\`${file.file}\``).join(", ") + (code.length > 3 ? ` and ${code.length - 3} more` : "");
+    raise(2, `Changes code (${names}) without changing any test.`);
+  }
   for (const rule of policy.high_risk) {
     const touched = files.filter((file) => matchesAny(file.file, rule.paths));
     if (touched.length > 0) {
@@ -338,7 +349,24 @@ function decide({ risk, steps, policy }) {
   if (blocking.length > 0) verdict = "changes_requested";
   else if (ran.length === 0 || failed.length > 0) verdict = "incomplete";
 
-  return { verdict, tier, reasons, findings, blocking: blocking.map((finding) => finding.key), human_review: tier >= 2 };
+  // Whether a person needs to review the PR, and why. Plain rules set it, and
+  // the models can only add to it (needs_human raises the tier). Advisory for
+  // now: it is recorded with each review, so it can be compared later with
+  // what people found, but it does not block or allow a merge.
+  const humanReasons = [];
+  if (tier >= 2) humanReasons.push(`Tier ${tier}: see the reasons above.`);
+  if (blocking.length > 0) humanReasons.push("A finding blocks: a person should check the fix.");
+  if (verdict === "incomplete") humanReasons.push("A review step failed, so the review is incomplete.");
+
+  return {
+    verdict,
+    tier,
+    reasons,
+    findings,
+    blocking: blocking.map((finding) => finding.key),
+    human_review: humanReasons.length > 0,
+    human_review_reasons: humanReasons,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -935,6 +963,36 @@ function costSummary(result) {
   ].join("\n");
 }
 
+// A hidden, machine-readable copy of the decision, kept in the PR comment so
+// that `audit.js` can later compare it with what people found.
+const DECISION_MARKER = "ai-review-decision";
+
+function decisionRecord(result) {
+  const record = {
+    v: 1,
+    sha: result.change.head,
+    human_review: Boolean(result.human_review),
+    tier: result.tier,
+    verdict: result.verdict,
+    blocking: result.blocking.length,
+    findings: result.findings.length,
+    reasons: result.reasons,
+    cost_usd: result.cost_usd ?? null,
+  };
+  // "--" can't appear inside an HTML comment.
+  return `<!-- ${DECISION_MARKER} ${JSON.stringify(record).replace(/--/g, "\\u002d\\u002d")} -->`;
+}
+
+function parseDecision(body) {
+  const match = String(body || "").match(new RegExp(`<!-- ${DECISION_MARKER} (\\{.*\\}) -->`));
+  if (!match) return null;
+  try {
+    return JSON.parse(match[1]);
+  } catch {
+    return null;
+  }
+}
+
 function buildComment(result, links = {}) {
   const sha = result.change.head;
   const blocking = new Set(result.blocking);
@@ -954,6 +1012,12 @@ function buildComment(result, links = {}) {
   if (result.reasons.length > 0) {
     lines.push(`**Why tier ${result.tier}**\n${result.reasons.map((reason) => `- ${reason}`).join("\n")}`);
   }
+
+  lines.push(
+    result.human_review
+      ? `**Human review: needed.** ${(result.human_review_reasons || []).join(" ")} <sub>(advisory)</sub>`
+      : "**Human review: not needed** once CI is green. <sub>(advisory: nothing enforces this yet)</sub>",
+  );
 
   if (shown.length > 0) {
     // Blocking first, then by severity; the details are folded away so the
@@ -1002,6 +1066,7 @@ function buildComment(result, links = {}) {
   if (links.runUrl) footer.push(`[run](${links.runUrl})`);
   footer.push(`total model cost ${formatCost(result.cost_usd ?? null, result.tokens)}`);
   lines.push(`<sub>${footer.join(" · ")}</sub>`);
+  lines.push(decisionRecord(result));
 
   let body = lines.join("\n\n");
   if (body.length > COMMENT_LIMIT) body = body.slice(0, COMMENT_LIMIT) + "\n\n_Cut short: see the run for the full result._";
@@ -1100,6 +1165,7 @@ async function publish({ github, context, core, outFile, comment, failOnBlocking
   }
   core.setOutput("verdict", result.verdict);
   core.setOutput("tier", String(result.tier));
+  core.setOutput("human_review", String(Boolean(result.human_review)));
 
   const number = context.payload.pull_request?.number;
   if (comment && number) {
@@ -1224,6 +1290,8 @@ module.exports = {
   buildPackage,
   chatConfig,
   costFromTokens,
+  decisionRecord,
+  parseDecision,
   costSummary,
   childEnv,
   ciReview,

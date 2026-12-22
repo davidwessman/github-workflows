@@ -98,7 +98,7 @@ test("risk tiers come from size, routine files, hotspots and risky paths", () =>
   const small = review.assessRisk({ files: [{ file: "docs/a.md", added: 4, deleted: 0 }], policy, history: [] });
   assert.equal(small.tier, 0);
 
-  const lockOnly = review.assessRisk({ files: [{ file: "app/a.rb", added: 10, deleted: 0 }, { file: "package-lock.json", added: 900, deleted: 900 }], policy, history: [] });
+  const lockOnly = review.assessRisk({ files: [{ file: "app/a.rb", added: 6, deleted: 0 }, { file: "test/a_test.rb", added: 4, deleted: 0 }, { file: "package-lock.json", added: 900, deleted: 900 }], policy, history: [] });
   assert.equal(lockOnly.tier, 1);
   assert.equal(lockOnly.lines, 10);
 
@@ -112,7 +112,37 @@ test("risk tiers come from size, routine files, hotspots and risky paths", () =>
     history: [],
   });
   assert.equal(risky.tier, 3);
-  assert.match(risky.reasons[0], /Database migration: `db\/migrate\/1_add.rb`/);
+  assert.ok(risky.reasons.some((reason) => /Database migration: `db\/migrate\/1_add.rb`/.test(reason)));
+
+  // Code changed with no test changed needs a person; docs alone don't.
+  const untested = review.assessRisk({ files: [{ file: "app/a.rb", added: 3, deleted: 1 }, { file: "README.md", added: 1, deleted: 0 }], policy, history: [] });
+  assert.equal(untested.tier, 2);
+  assert.deepEqual(untested.reasons, ["Changes code (`app/a.rb`) without changing any test."]);
+  const removal = review.assessRisk({ files: [{ file: "app/a.rb", added: 0, deleted: 8 }], policy, history: [] });
+  assert.equal(removal.tier, 1);
+});
+
+test("the human review decision comes from the tier, blockers and failed steps, and is recorded in the comment", () => {
+  const ok = { name: "correctness", output: { summary: "", needs_human: false, needs_human_reason: "", findings: [] } };
+  const low = review.decide({ risk: { tier: 1, lines: 5, reasons: [] }, steps: [ok], policy });
+  assert.equal(low.human_review, false);
+  assert.deepEqual(low.human_review_reasons, []);
+
+  const failed = review.decide({ risk: { tier: 1, lines: 5, reasons: [] }, steps: [ok, { name: "rules", error: "timeout" }], policy });
+  assert.equal(failed.human_review, true);
+  assert.match(failed.human_review_reasons[0], /incomplete/);
+
+  const blocked = review.decide({ risk: { tier: 0, lines: 5, reasons: [] }, steps: [{ ...ok, output: { ...ok.output, findings: [finding()] } }], policy });
+  assert.equal(blocked.human_review, true);
+
+  const result = { ...low, change: { head: "a".repeat(40) }, steps: [ok], reasons: ["Has -- dashes } and braces"], cost_usd: 0.01 };
+  const comment = review.buildComment(result);
+  assert.match(comment, /\*\*Human review: not needed\*\* once CI is green/);
+  const record = review.parseDecision(comment);
+  assert.equal(record.human_review, false);
+  assert.equal(record.sha, "a".repeat(40));
+  assert.deepEqual(record.reasons, ["Has -- dashes } and braces"]);
+  assert.doesNotMatch(comment.split("<!-- ai-review-decision")[1].slice(0, -4), /--/);
 });
 
 test("plain code sets the verdict; steps can raise the tier but not lower it", () => {

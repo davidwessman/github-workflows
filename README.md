@@ -188,6 +188,30 @@ for now). A step or fallback on another model sets its own price in USD per
 million tokens, `"price": { "input": 0.7, "output": 2.1 }`; without one, the
 comment shows tokens only. Codex reports neither.
 
+**Human review (advisory).** Each review also decides whether a person
+needs to look at the PR. Plain rules set it, and the models can only add to
+it, never remove it. A person is needed when any of these is true:
+
+- The tier is 2 or higher. That covers risky paths, size, hotspots, changes
+  to the review's own config, a model asking for a person, and code changed
+  without any test changed (`tests` in the policy lists what counts as a test).
+- A finding blocks.
+- A step failed, so the review is incomplete.
+
+The decision is shown in the comment, set as the `human_review` output, and
+recorded in a hidden `ai-review-decision` line in the comment. Nothing
+enforces it yet. To check it against what really happened, run the audit
+over merged PRs:
+
+```sh
+GITHUB_TOKEN=$(gh auth token) npx -p github:davidwessman/github-workflows ai-review-audit --repo owner/name --limit 50
+```
+
+It lists each PR with the decision and what people found afterwards (changes
+requested, review comments, commits after the AI review, a later revert or fix
+naming the PR), and counts the PRs it would have skipped that needed a
+person. Let low-risk PRs skip review only once that count stays at zero.
+
 **On a laptop.** The same review runs before pushing, uncommitted and
 untracked files included, with the `claude` and `codex` CLIs you are signed in
 to. It prints the comment and exits with 1 when a finding blocks, so it also

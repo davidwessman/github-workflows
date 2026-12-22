@@ -36,6 +36,9 @@ on:
       tier:
         description: "Risk tier, 0 (routine) to 3 (high risk)"
         value: ${{ jobs.review.outputs.tier }}
+      human_review:
+        description: "true when a person should review the PR (advisory)"
+        value: ${{ jobs.review.outputs.human_review }}
 
 jobs:
   review:
@@ -52,6 +55,7 @@ jobs:
     outputs:
       verdict: ${{ steps.review.outputs.verdict }}
       tier: ${{ steps.review.outputs.tier }}
+      human_review: ${{ steps.review.outputs.human_review }}
     steps:
       # Full history: the review counts past fixes and reverts per file.
       - uses: actions/checkout@v7.0.1
