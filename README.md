@@ -189,6 +189,24 @@ for now). A step or fallback on another model sets its own price in USD per
 million tokens, `"price": { "input": 0.7, "output": 2.1 }`; without one, the
 comment shows tokens only. Codex reports neither.
 
+**Understand this change.** The comment opens with what a reviewer needs to
+understand the change before reading code. The work is split:
+
+- The author writes the parts only they can: **Why**, **Decision** and
+  **Unsure about**, in the PR description. Plain code checks they are there,
+  scaled by risk with `author_sections`: none for Routine, Why for Low risk,
+  all three for Medium and High risk. A section counts when it is a heading
+  or a bold label with text after it. Text inside `<!-- -->` doesn't count, so
+  a template's hints don't pass for an answer.
+- The intent step drafts what changes in the system, where to start reading,
+  the earlier decisions the change touches, and up to two questions when the
+  why or the decision is unclear. Set `"explains": true` on another step to
+  have it draft this instead.
+
+A PR template with those headings helps authors. The skidor repository has
+one in `.github/pull_request_template.md`. Missing sections don't block, and
+are kept in the hidden decision record as `author_missing`.
+
 **Human review (advisory).** Each review also decides whether a person
 needs to look at the PR. Plain rules set it, and the models can only add to
 it, never remove it. A person is needed when any of these is true:
