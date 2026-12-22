@@ -188,7 +188,10 @@ repository instead with `"prompt": "path/in/repo.md"`, or another built-in
 prompt with `"uses"`, for example a second bug hunt on another model:
 `{ "name": "second-opinion", "uses": "correctness", "harness": "mistral" }`. A
 step with any other name needs one of the two.
-Steps can also set `max_budget_usd` (Claude only).
+Steps can also set `max_budget_usd` (Claude only), and `max_severity` to cap
+their findings, for example `"minor"` so a step never blocks. Findings from
+different steps on the same file and line count as one, at the highest
+severity.
 
 **Cost.** Claude reports its own cost. For API harnesses, the review counts
 tokens and prices them from a list price in `review.js` (`mistral-large-4-0`
