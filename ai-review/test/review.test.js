@@ -585,3 +585,74 @@ test("agents never see the keys of chat APIs", () => {
   const env = { PATH: "/bin", MISTRAL_API_KEY: "m", AZURE_KEY: "a", ANTHROPIC_API_KEY: "k" };
   assert.deepEqual(review.childEnv(env, "claude", ["MISTRAL_API_KEY", "AZURE_KEY"]), { PATH: "/bin", ANTHROPIC_API_KEY: "k" });
 });
+
+test("author sections are checked by risk level, as headings or bold labels with text", () => {
+  const full = "## Why\nSwiss venues show as Muenster.\n\n**Decision:** Treat Swiss names like German ones.\n\n**Unsure about**\nFrench names.";
+  assert.deepEqual(review.authorSections(full, 2, policy), { wanted: ["Why", "Decision", "Unsure about"], missing: [] });
+  assert.deepEqual(review.authorSections(full, 0, policy).wanted, []);
+
+  // Empty template sections and text inside HTML comments don't count.
+  const template = "## Why\n<!-- What problem does this solve? -->\n\n## Decision\n\n## Unsure about\nNothing, it's small.";
+  assert.deepEqual(review.authorSections(template, 3, policy).missing, ["Why", "Decision"]);
+  assert.deepEqual(review.authorSections("", 1, policy).missing, ["Why"]);
+  assert.deepEqual(review.authorSections("- **Why**: the feed broke", 1, policy).missing, []);
+});
+
+test("an explaining step gets the understanding schema and its draft reaches the comment", async () => {
+  const schema = { type: "object", required: ["summary"], properties: { summary: { type: "string" } } };
+  let seen;
+  const runner = async (choice, options) => {
+    seen = options;
+    return {
+      output: {
+        summary: "ok",
+        needs_human: false,
+        needs_human_reason: "",
+        findings: [],
+        understanding: {
+          what_changes: "Swiss places get umlauts.",
+          reading_order: [{ file: "app/models/country.rb", why: "the spelling rules" }, { file: "", why: "dropped" }],
+          earlier_decisions: ["Reverses the comment in country.rb that leaves Swiss names alone."],
+          questions: ["Could French names change?", "Two", "Three is too many"],
+        },
+      },
+    };
+  };
+  const common = { packageText: "pkg", schema, cwd: process.cwd(), env: { ANTHROPIC_API_KEY: "x" }, policy, firstReview: true, promptsDir: require("node:path").join(__dirname, "..", "prompts"), runner, exists: () => true };
+  const step = await review.runStep({ name: "intent", harness: "claude", model: "m" }, common);
+  assert.ok(seen.schema.required.includes("understanding"));
+  assert.match(seen.prompt, /Help the reviewer understand the change/);
+  assert.equal(step.output.understanding.reading_order.length, 1);
+  assert.equal(step.output.understanding.questions.length, 2);
+
+  const other = await review.runStep({ name: "correctness", harness: "claude", model: "m" }, common);
+  assert.ok(!seen.schema.required.includes("understanding"));
+  assert.doesNotMatch(seen.prompt, /Help the reviewer understand/);
+  assert.ok(other.output);
+
+  const comment = review.buildComment(
+    {
+      change: { head: "abc" },
+      verdict: "passed",
+      tier: 2,
+      reasons: ["Changes code without tests."],
+      findings: [],
+      blocking: [],
+      steps: [step],
+      human_review: true,
+      human_review_reasons: ["Medium risk: see why above."],
+      understanding: step.output.understanding,
+      author: { wanted: ["Why", "Decision", "Unsure about"], missing: ["Decision", "Unsure about"] },
+      cost_usd: 0.01,
+    },
+    { server: "https://github.com", repo: "o/r" },
+  );
+  assert.match(comment, /\*\*Medium risk\*\* · no findings\n\n### Understand this change\n\*\*What changes:\*\* Swiss places get umlauts\./);
+  assert.match(comment, /1\. \[`app\/models\/country.rb`\]\(https:\/\/github.com\/o\/r\/blob\/abc\/app\/models\/country.rb\): the spelling rules/);
+  assert.match(comment, /\*\*From the author:\*\* ✅ Why · ❌ Decision · ❌ Unsure about\. Please add \*\*Decision\*\* and \*\*Unsure about\*\* to the description/);
+  assert.deepEqual(review.parseDecision(comment).author_missing, ["Decision", "Unsure about"]);
+
+  // Nothing to say: no section at all.
+  const quiet = review.buildComment({ change: { head: "abc" }, verdict: "passed", tier: 0, reasons: [], findings: [], blocking: [], steps: [], author: { wanted: [], missing: [] } });
+  assert.doesNotMatch(quiet, /Understand this change/);
+});

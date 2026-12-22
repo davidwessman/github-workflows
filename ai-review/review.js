@@ -46,6 +46,12 @@ const DEFAULT_POLICY = {
   // Test files. A change to other code that changes none of these needs a
   // person, since nothing shows the new behavior was checked.
   tests: ["test/**", "tests/**", "spec/**", "**/__tests__/**", "**/*.test.*", "**/*.spec.*", "**/*_test.*", "**/*_spec.*", "**/test_*.*"],
+  // Sections the author writes in the PR description, by risk level (Routine,
+  // Low, Medium, High). The bot can describe what a change does, but only the
+  // author can say why, what was decided and what they are unsure about, and
+  // writing it shows they understand the change. A section counts when it
+  // is a heading or a bold label ("## Why" or "**Why:**") with text after it.
+  author_sections: [[], ["Why"], ["Why", "Decision", "Unsure about"], ["Why", "Decision", "Unsure about"]],
   // Instruction files given to every step, when they exist.
   instructions: ["AGENTS.md", "CLAUDE.md"],
   // [{ paths: [glob], reason: "" }]: a change touching these needs a person.
@@ -66,6 +72,9 @@ const DEFAULT_POLICY = {
   // prefer a model family it does not write code with and still get a
   // review without that account.
   steps: [
+    // `explains` (on by default for intent) also drafts the "Understand
+    // this change" section: what changes, where to start reading, earlier
+    // decisions it touches, and questions for the author.
     { name: "intent", harness: "claude", model: "claude-sonnet-5-5" },
     {
       name: "correctness",
@@ -366,6 +375,40 @@ function decide({ risk, steps, policy }) {
   };
 }
 
+// Which of the sections the author should write are in the description.
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function authorSections(body, tier, policy) {
+  const wanted = (policy.author_sections || [])[tier] || [];
+  const text = String(body || "").replace(/<!--[\s\S]*?-->/g, "");
+  const lines = text.split("\n");
+  const label = (line) => {
+    const heading = line.match(/^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$/);
+    if (heading) return { name: heading[1].replace(/[*_:]/g, "").trim(), rest: "" };
+    const bold = line.match(/^\s*(?:[-*]\s+)?\*\*([^*]+?):?\*\*:?\s*(.*)$/);
+    if (bold) return { name: bold[1].replace(/:$/, "").trim(), rest: bold[2] };
+    return null;
+  };
+  const present = (name) => {
+    const pattern = new RegExp(`^${escapeRegExp(name)}\\b`, "i");
+    const start = lines.findIndex((line) => {
+      const found = label(line);
+      return found && pattern.test(found.name);
+    });
+    if (start === -1) return false;
+    if (label(lines[start]).rest.trim()) return true;
+    for (const line of lines.slice(start + 1)) {
+      if (label(line)) return false;
+      if (line.trim()) return true;
+    }
+    return false;
+  };
+  const missing = wanted.filter((name) => !present(name));
+  return { wanted, missing };
+}
+
 // ---------------------------------------------------------------------------
 // Prompts
 
@@ -409,6 +452,75 @@ function buildPackage({ change, risk, history, instructions, rules, diff }) {
     diff.truncated ? "The diff was cut short. Read the remaining changed files from the working directory." : "",
   );
   return sections.filter(Boolean).join("\n\n");
+}
+
+const UNDERSTANDING_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["what_changes", "reading_order", "earlier_decisions", "questions"],
+  properties: {
+    what_changes: {
+      type: "string",
+      description:
+        "At most three plain sentences for a colleague who hasn't seen the code: how the system behaves differently after this change, for users and for other code. Not a list of edited files.",
+    },
+    reading_order: {
+      type: "array",
+      description: "Up to five changed files, in the order a reviewer should read them to understand the change, starting with the heart of it.",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["file", "why"],
+        properties: {
+          file: { type: "string", description: "Path relative to the repository root." },
+          why: { type: "string", description: "What to look at there, in at most 12 words." },
+        },
+      },
+    },
+    earlier_decisions: {
+      type: "array",
+      description:
+        "Earlier decisions this change keeps, changes or reverses, as one sentence each, naming where the decision is written (a comment, a doc, the instructions, a test). Only ones you can point to; empty when none.",
+      items: { type: "string" },
+    },
+    questions: {
+      type: "array",
+      description:
+        "Zero to two questions for the author, only when the description leaves the why, the decision or a risk unclear. Each answerable in a sentence or two.",
+      items: { type: "string" },
+    },
+  },
+};
+
+const UNDERSTANDING_NOTE = [
+  "## Help the reviewer understand the change",
+  "Besides your review, fill in `understanding`, which is shown at the top of the review so that a person can understand and maintain this change.",
+  "Describe behavior, not the diff. Don't restate the author's why or decision, and don't invent one: if the description doesn't say it, ask in `questions`.",
+  "List an earlier decision only when you can name where it is written.",
+].join("\n\n");
+
+function explainSchema(schema) {
+  return {
+    ...schema,
+    required: [...(schema.required || []), "understanding"],
+    properties: { ...(schema.properties || {}), understanding: UNDERSTANDING_SCHEMA },
+  };
+}
+
+function normalizeUnderstanding(value) {
+  if (!value || typeof value !== "object") return null;
+  const strings = (list, max) => (Array.isArray(list) ? list : []).map((item) => String(item || "").trim()).filter(Boolean).slice(0, max);
+  const understanding = {
+    what_changes: String(value.what_changes || "").trim(),
+    reading_order: (Array.isArray(value.reading_order) ? value.reading_order : [])
+      .filter((item) => item && item.file)
+      .slice(0, 5)
+      .map((item) => ({ file: String(item.file), why: String(item.why || "").trim() })),
+    earlier_decisions: strings(value.earlier_decisions, 5),
+    questions: strings(value.questions, 2),
+  };
+  const empty = !understanding.what_changes && understanding.reading_order.length + understanding.earlier_decisions.length + understanding.questions.length === 0;
+  return empty ? null : understanding;
 }
 
 function outputInstructions(schema) {
@@ -457,6 +569,7 @@ function normalizeOutput(output) {
     summary: String(output?.summary || ""),
     needs_human: Boolean(output?.needs_human),
     needs_human_reason: String(output?.needs_human_reason || ""),
+    ...(output?.understanding ? { understanding: normalizeUnderstanding(output.understanding) } : {}),
     findings: findings
       .filter((finding) => finding && finding.title)
       .map((finding) => ({
@@ -678,6 +791,8 @@ async function runStep(step, { packageText, fileContext = "", chatKeys = [], sch
   }
 
   const passes = firstReview ? Math.max(1, step.passes || 1) : 1;
+  const explains = step.explains ?? (step.uses || step.name) === "intent";
+  const stepSchema = explains ? explainSchema(schema) : schema;
   // All passes of a step share one time budget, so the job timeout holds.
   const deadline = now() + (policy.step_timeout_minutes || 10) * 60000;
   const merged = { summary: "", needs_human: false, needs_human_reason: "", findings: [] };
@@ -701,10 +816,10 @@ async function runStep(step, { packageText, fileContext = "", chatKeys = [], sch
     for (let pass = 0; pass < passes; pass++) {
       const timeoutMs = deadline - now();
       if (timeoutMs < 60000) break;
-      const prompt = [template, packageText, chat ? fileContext : "", previousFindingsNote(merged.findings), outputInstructions(schema)]
+      const prompt = [template, packageText, chat ? fileContext : "", previousFindingsNote(merged.findings), explains ? UNDERSTANDING_NOTE : "", outputInstructions(stepSchema)]
         .filter(Boolean)
         .join("\n\n");
-      const result = await runner(choice, { prompt, schema, cwd, timeoutMs, env, chatKeys, budgetUsd: step.max_budget_usd });
+      const result = await runner(choice, { prompt, schema: stepSchema, cwd, timeoutMs, env, chatKeys, budgetUsd: step.max_budget_usd });
       const output = normalizeOutput(result.output);
       if (result.cost_usd != null) cost = (cost || 0) + result.cost_usd;
       if (result.tokens) {
@@ -716,6 +831,7 @@ async function runStep(step, { packageText, fileContext = "", chatKeys = [], sch
       const fresh = output.findings.filter((finding) => !known.has(findingKey(finding)));
       merged.findings.push(...fresh);
       merged.summary = merged.summary || output.summary;
+      if (output.understanding && !merged.understanding) merged.understanding = output.understanding;
       if (output.needs_human) {
         merged.needs_human = true;
         merged.needs_human_reason = merged.needs_human_reason || output.needs_human_reason;
@@ -874,6 +990,7 @@ async function review({ cwd, policyFile, base, head, title, body, env = process.
   );
 
   const decision = decide({ risk, steps: results, policy });
+  const understanding = results.map((step) => step.output?.understanding).find(Boolean) || null;
   return {
     version: 1,
     created_at: new Date().toISOString(),
@@ -882,6 +999,8 @@ async function review({ cwd, policyFile, base, head, title, body, env = process.
     history: history.filter((entry) => entry.fixes > 0),
     steps: results,
     ...decision,
+    understanding,
+    author: authorSections(change.body, decision.tier, policy),
     cost_usd: results.some((step) => step.cost_usd != null) ? results.reduce((sum, step) => sum + (step.cost_usd || 0), 0) : null,
     tokens: results.reduce(
       (sum, step) => (step.tokens ? { input: sum.input + (step.tokens.input || 0), output: sum.output + (step.tokens.output || 0) } : sum),
@@ -974,6 +1093,7 @@ function decisionRecord(result) {
     blocking: result.blocking.length,
     findings: result.findings.length,
     reasons: result.reasons,
+    author_missing: result.author?.missing || [],
     cost_usd: result.cost_usd ?? null,
   };
   // "--" can't appear inside an HTML comment.
@@ -988,6 +1108,36 @@ function parseDecision(body) {
   } catch {
     return null;
   }
+}
+
+// What a reviewer needs to understand the change before reading the code:
+// the bot's draft of what changes and where to start, and whether the author
+// wrote the parts only they can write.
+function understandSection(result, links = {}) {
+  const parts = [];
+  const draft = result.understanding;
+  if (draft?.what_changes) parts.push(`**What changes:** ${draft.what_changes}`);
+  if (draft?.reading_order?.length) {
+    parts.push(
+      "**Start reading here**\n" +
+        draft.reading_order.map((item, index) => `${index + 1}. ${findingLocation({ file: item.file, line: null }, { ...links, sha: result.change.head })}${item.why ? `: ${item.why}` : ""}`).join("\n"),
+    );
+  }
+  if (draft?.earlier_decisions?.length) parts.push("**Earlier decisions it touches**\n" + draft.earlier_decisions.map((item) => `- ${item}`).join("\n"));
+  if (draft?.questions?.length) parts.push("**Questions for the author**\n" + draft.questions.map((item) => `- ${item}`).join("\n"));
+
+  const author = result.author;
+  if (author?.wanted?.length) {
+    const marks = author.wanted.map((name) => `${author.missing.includes(name) ? "❌" : "✅"} ${name}`).join(" · ");
+    const ask =
+      author.missing.length > 0
+        ? ` Please add ${author.missing.map((name) => `**${name}**`).join(", ").replace(/, ([^,]*)$/, " and $1")} to the description, in your own words.`
+        : "";
+    parts.push(`**From the author:** ${marks}.${ask}`);
+  }
+  if (parts.length === 0) return null;
+  if (draft) parts.push("<sub>What changes, the reading order and the questions are drafted by the AI from the diff. The why, the decision and the doubts are the author's.</sub>");
+  return "### Understand this change\n" + parts.join("\n\n");
 }
 
 function buildComment(result, links = {}) {
@@ -1005,6 +1155,9 @@ function buildComment(result, links = {}) {
   );
   if (result.verdict === "changes_requested") lines.push("Fix the 🛑 findings, or reply to say why they are wrong.");
   if (result.verdict === "incomplete") lines.push("Some steps did not run. See the details at the bottom.");
+
+  const understand = understandSection(result, links);
+  if (understand) lines.push(understand);
 
   if (result.reasons.length > 0) {
     lines.push(`**Why ${riskLabel(result.tier).toLowerCase()}**\n${result.reasons.map((reason) => `- ${reason}`).join("\n")}`);
@@ -1281,6 +1434,9 @@ if (require.main === module) {
 
 module.exports = {
   riskLabel,
+  authorSections,
+  explainSchema,
+  normalizeUnderstanding,
   DEFAULT_POLICY,
   assessRisk,
   buildComment,
