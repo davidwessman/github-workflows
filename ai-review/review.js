@@ -509,13 +509,13 @@ function explainSchema(schema) {
 
 function normalizeUnderstanding(value) {
   if (!value || typeof value !== "object") return null;
-  const strings = (list, max) => (Array.isArray(list) ? list : []).map((item) => String(item || "").trim()).filter(Boolean).slice(0, max);
+  const strings = (list, max) => (Array.isArray(list) ? list : []).map((item) => modelText(item).trim()).filter(Boolean).slice(0, max);
   const understanding = {
-    what_changes: String(value.what_changes || "").trim(),
+    what_changes: modelText(value.what_changes).trim(),
     reading_order: (Array.isArray(value.reading_order) ? value.reading_order : [])
-      .filter((item) => item && item.file)
-      .slice(0, 5)
-      .map((item) => ({ file: String(item.file), why: String(item.why || "").trim() })),
+      .map((item) => ({ file: modelPath(item?.file), why: modelText(item?.why).trim() }))
+      .filter((item) => item.file)
+      .slice(0, 5),
     earlier_decisions: strings(value.earlier_decisions, 5),
     questions: strings(value.questions, 2),
   };
@@ -563,23 +563,38 @@ function extractJson(text) {
   throw new Error(`The model's answer was not JSON: ${text.slice(0, 200)}`);
 }
 
+// Model text goes into PR comments, and the PR it read can steer it. Keep it
+// from mentioning people or teams, from adding raw HTML (including the
+// comment's own <!-- ai-review --> markers), and from breaking out of the
+// links the comment builds around file paths.
+function modelText(value) {
+  return String(value || "")
+    .replace(/@(?=[A-Za-z0-9])/g, "@\u200b")
+    .replace(/<(?=[A-Za-z/!?])/g, "&lt;");
+}
+
+function modelPath(value) {
+  const file = String(value || "");
+  return /^[\w.@+\-/]+$/.test(file) && !file.split("/").includes("..") ? file : "";
+}
+
 function normalizeOutput(output) {
   const findings = Array.isArray(output?.findings) ? output.findings : [];
   return {
-    summary: String(output?.summary || ""),
+    summary: modelText(output?.summary),
     needs_human: Boolean(output?.needs_human),
-    needs_human_reason: String(output?.needs_human_reason || ""),
+    needs_human_reason: modelText(output?.needs_human_reason),
     ...(output?.understanding ? { understanding: normalizeUnderstanding(output.understanding) } : {}),
     findings: findings
       .filter((finding) => finding && finding.title)
       .map((finding) => ({
-        file: String(finding.file || ""),
+        file: modelPath(finding.file),
         line: Number.isInteger(finding.line) && finding.line > 0 ? finding.line : null,
         severity: SEVERITY_ORDER[finding.severity] === undefined ? "minor" : finding.severity,
         confidence: Math.min(1, Math.max(0, Number(finding.confidence) || 0)),
-        title: String(finding.title),
-        explanation: String(finding.explanation || ""),
-        suggestion: String(finding.suggestion || ""),
+        title: modelText(finding.title),
+        explanation: modelText(finding.explanation),
+        suggestion: modelText(finding.suggestion),
       })),
   };
 }
@@ -722,6 +737,9 @@ async function runHarness(choice, { prompt, schema, cwd, timeoutMs, env: fullEnv
       "--no-session-persistence",
       // Only built-in tools: MCP servers in the repository could reach the network.
       "--strict-mcp-config",
+      // Loads no settings or hooks from the PR's .claude/ folder, and keeps
+      // the file tools inside the checkout (so not /proc or the home folder).
+      "--restricted",
     ];
     if (choice.model) args.push("--model", choice.model);
     if (budgetUsd) args.push("--max-budget-usd", String(budgetUsd));
@@ -1291,12 +1309,18 @@ async function ciReview({ cwd, eventPath, policyFile, outFile, firstReview, env 
   return result;
 }
 
+// A comment by a bot with the marker. People can quote the marker, and the
+// review must not treat their comments as its own.
+function isReviewComment(item) {
+  return item.user?.type === "Bot" && Boolean(item.body?.includes(MARKER));
+}
+
 async function isFirstReview({ github, context }) {
   const number = context.payload.pull_request?.number;
   if (!number) return true;
   const { owner, repo } = context.repo;
   const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: number, per_page: 100 });
-  return !comments.some((item) => item.body?.includes(MARKER));
+  return !comments.some(isReviewComment);
 }
 
 async function publish({ github, context, core, outFile, comment, failOnBlocking }) {
@@ -1321,7 +1345,7 @@ async function publish({ github, context, core, outFile, comment, failOnBlocking
   if (comment && number) {
     try {
       const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: number, per_page: 100 });
-      const existing = comments.find((item) => item.body?.includes(MARKER));
+      const existing = comments.find(isReviewComment);
       if (existing) {
         await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
       } else {
@@ -1330,7 +1354,7 @@ async function publish({ github, context, core, outFile, comment, failOnBlocking
 
       const reviewComments = await github.paginate(github.rest.pulls.listReviewComments, { owner, repo, pull_number: number, per_page: 100 });
       const posted = new Set(
-        reviewComments.map((item) => item.body?.match(/<!-- ai-review:(\w+) -->/)?.[1]).filter(Boolean),
+        reviewComments.filter((item) => item.user?.type === "Bot").map((item) => item.body?.match(/<!-- ai-review:(\w+) -->/)?.[1]).filter(Boolean),
       );
       const inline = inlineComments(result, posted);
       if (inline.length > 0) {
