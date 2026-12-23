@@ -98,7 +98,7 @@ test("risk tiers come from size, routine files, hotspots and risky paths", () =>
   const small = review.assessRisk({ files: [{ file: "docs/a.md", added: 4, deleted: 0 }], policy, history: [] });
   assert.equal(small.tier, 0);
 
-  const lockOnly = review.assessRisk({ files: [{ file: "app/a.rb", added: 10, deleted: 0 }, { file: "package-lock.json", added: 900, deleted: 900 }], policy, history: [] });
+  const lockOnly = review.assessRisk({ files: [{ file: "app/a.rb", added: 6, deleted: 0 }, { file: "test/a_test.rb", added: 4, deleted: 0 }, { file: "package-lock.json", added: 900, deleted: 900 }], policy, history: [] });
   assert.equal(lockOnly.tier, 1);
   assert.equal(lockOnly.lines, 10);
 
@@ -112,7 +112,37 @@ test("risk tiers come from size, routine files, hotspots and risky paths", () =>
     history: [],
   });
   assert.equal(risky.tier, 3);
-  assert.match(risky.reasons[0], /Database migration: `db\/migrate\/1_add.rb`/);
+  assert.ok(risky.reasons.some((reason) => /Database migration: `db\/migrate\/1_add.rb`/.test(reason)));
+
+  // Code changed with no test changed needs a person; docs alone don't.
+  const untested = review.assessRisk({ files: [{ file: "app/a.rb", added: 3, deleted: 1 }, { file: "README.md", added: 1, deleted: 0 }], policy, history: [] });
+  assert.equal(untested.tier, 2);
+  assert.deepEqual(untested.reasons, ["Changes code (`app/a.rb`) without changing any test."]);
+  const removal = review.assessRisk({ files: [{ file: "app/a.rb", added: 0, deleted: 8 }], policy, history: [] });
+  assert.equal(removal.tier, 1);
+});
+
+test("the human review decision comes from the tier, blockers and failed steps, and is recorded in the comment", () => {
+  const ok = { name: "correctness", output: { summary: "", needs_human: false, needs_human_reason: "", findings: [] } };
+  const low = review.decide({ risk: { tier: 1, lines: 5, reasons: [] }, steps: [ok], policy });
+  assert.equal(low.human_review, false);
+  assert.deepEqual(low.human_review_reasons, []);
+
+  const failed = review.decide({ risk: { tier: 1, lines: 5, reasons: [] }, steps: [ok, { name: "rules", error: "timeout" }], policy });
+  assert.equal(failed.human_review, true);
+  assert.match(failed.human_review_reasons[0], /incomplete/);
+
+  const blocked = review.decide({ risk: { tier: 0, lines: 5, reasons: [] }, steps: [{ ...ok, output: { ...ok.output, findings: [finding()] } }], policy });
+  assert.equal(blocked.human_review, true);
+
+  const result = { ...low, change: { head: "a".repeat(40) }, steps: [ok], reasons: ["Has -- dashes } and braces"], cost_usd: 0.01 };
+  const comment = review.buildComment(result);
+  assert.match(comment, /\*\*Human review: not needed\*\* once CI is green/);
+  const record = review.parseDecision(comment);
+  assert.equal(record.human_review, false);
+  assert.equal(record.sha, "a".repeat(40));
+  assert.deepEqual(record.reasons, ["Has -- dashes } and braces"]);
+  assert.doesNotMatch(comment.split("<!-- ai-review-decision")[1].slice(0, -4), /--/);
 });
 
 test("plain code sets the verdict; steps can raise the tier but not lower it", () => {
@@ -233,7 +263,7 @@ test("reviews a branch end to end with a stand-in model", async () => {
 
   const comment = review.buildComment(result, { server: "https://github.com", repo: "o/r", runUrl: "https://github.com/o/r/actions/runs/1" });
   assert.match(comment, /Changes requested/);
-  assert.match(comment, /Tier 3/);
+  assert.match(comment, /High risk/);
   assert.match(comment, /\[`app\/models\/event.rb:2`\]\(https:\/\/github.com\/o\/r\/blob\/[0-9a-f]{40}\/app\/models\/event.rb#L2\)/);
   assert.match(comment, /\| rules \| none \| skipped: No credentials for codex. \| n\/a \|/);
 });
@@ -312,7 +342,7 @@ test("in CI, reads config from the base commit, comments once, updates it later,
         listComments: () => issueComments,
         createComment: async ({ body }) => {
           calls.push("create");
-          issueComments.push({ id: 1, body });
+          issueComments.push({ id: 1, body, user: { login: "github-actions[bot]", type: "Bot" } });
         },
         updateComment: async ({ body }) => {
           calls.push("update");
@@ -323,7 +353,7 @@ test("in CI, reads config from the base commit, comments once, updates it later,
         listReviewComments: () => reviewComments,
         createReview: async ({ comments }) => {
           calls.push(`review:${comments.length}`);
-          reviewComments.push(...comments);
+          reviewComments.push(...comments.map((item) => ({ ...item, user: { login: "github-actions[bot]", type: "Bot" } })));
         },
       },
     },
@@ -339,7 +369,10 @@ test("in CI, reads config from the base commit, comments once, updates it later,
   };
   const context = { repo: { owner: "o", repo: "r" }, serverUrl: "https://github.com", runId: 1, payload: { pull_request: pullRequest } };
 
+  // A person quoting the marker doesn't make their comment the review's.
+  issueComments.push({ id: 99, body: "<!-- ai-review --> quoted", user: { login: "someone", type: "User" } });
   assert.equal(await review.isFirstReview({ github, context }), true);
+  issueComments.pop();
   await review.publish({ github, context, core, outFile, comment: true, failOnBlocking: true });
   assert.equal(await review.isFirstReview({ github, context }), false);
   await review.publish({ github, context, core, outFile, comment: true, failOnBlocking: true });
@@ -460,7 +493,7 @@ test("the comment leads with the verdict and folds the details away", () => {
     steps: [{ name: "correctness", harness: "claude", model: "m", cost_usd: 0.5, output: { findings: [blocker], summary: "One bug." } }],
     cost_usd: 0.5,
   });
-  assert.match(comment, /^<!-- ai-review -->\n\n## AI review: 🛑 Changes requested\n\n\*\*Tier 3\*\* · 2 findings \(1 blocker, 1 minor\)/);
+  assert.match(comment, /^<!-- ai-review -->\n\n## AI review: 🛑 Changes requested\n\n\*\*High risk\*\* · 2 findings \(1 blocker, 1 minor\)/);
   // Blocking findings come first, with their details folded.
   assert.match(comment, /1\. 🛑 \*\*Drops events\*\* · `a.rb:3`\n   <details><summary>Details<\/summary>/);
   assert.match(comment, /2\. 🟡 \*\*Stale comment\*\* · whole PR/);
@@ -471,6 +504,21 @@ test("a step's reason for a person is cut to its first sentence", () => {
   const steps = [{ name: "rules", output: { needs_human: true, needs_human_reason: "It changes the nightly scrapers, e.g. FIS. Second sentence with more.", findings: [] } }];
   const decision = review.decide({ risk: { tier: 0, reasons: [] }, steps, policy: review.DEFAULT_POLICY });
   assert.deepEqual(decision.reasons, ["The rules step asks for a person: It changes the nightly scrapers, e.g. FIS."]);
+});
+
+test("model text can't mention people, add HTML or break out of file links", () => {
+  const output = review.normalizeOutput({
+    summary: "Ping @org/team <!-- ai-review -->",
+    needs_human: true,
+    needs_human_reason: "<img src=x>",
+    findings: [finding({ title: "Bad @dave", file: "a.rb)](https://evil.example)" }), finding({ file: "../../etc/passwd" })],
+  });
+  assert.equal(output.summary, "Ping @\u200borg/team &lt;!-- ai-review -->");
+  assert.equal(output.needs_human_reason, "&lt;img src=x>");
+  assert.equal(output.findings[0].title, "Bad @\u200bdave");
+  assert.equal(output.findings[0].file, "");
+  assert.equal(output.findings[1].file, "");
+  assert.equal(review.normalizeOutput({ findings: [finding()] }).findings[0].file, "app/models/event.rb");
 });
 
 test("reports of the same line from two steps count once, at the higher severity", () => {
@@ -554,4 +602,78 @@ test("file context skips symlinks and directories, and fences files that contain
 test("agents never see the keys of chat APIs", () => {
   const env = { PATH: "/bin", MISTRAL_API_KEY: "m", AZURE_KEY: "a", ANTHROPIC_API_KEY: "k" };
   assert.deepEqual(review.childEnv(env, "claude", ["MISTRAL_API_KEY", "AZURE_KEY"]), { PATH: "/bin", ANTHROPIC_API_KEY: "k" });
+});
+
+test("author sections are checked by risk level, as headings or bold labels with text", () => {
+  const full = "## Why\nSwiss venues show as Muenster.\n\n**Decision:** Treat Swiss names like German ones.\n\n**Unsure about**\nFrench names.";
+  assert.deepEqual(review.authorSections(full, 2, policy), { wanted: ["Why", "Decision", "Unsure about"], missing: [] });
+  assert.deepEqual(review.authorSections(full, 0, policy).wanted, []);
+
+  // Empty template sections and text inside HTML comments don't count.
+  const template = "## Why\n<!-- What problem does this solve? -->\n\n## Decision\n\n## Unsure about\nNothing, it's small.";
+  assert.deepEqual(review.authorSections(template, 3, policy).missing, ["Why", "Decision"]);
+  assert.deepEqual(review.authorSections("", 1, policy).missing, ["Why"]);
+  assert.deepEqual(review.authorSections("- **Why**: the feed broke", 1, policy).missing, []);
+});
+
+test("an explaining step gets the understanding schema and its draft reaches the comment", async () => {
+  const schema = { type: "object", required: ["summary"], properties: { summary: { type: "string" } } };
+  let seen;
+  const runner = async (choice, options) => {
+    seen = options;
+    return {
+      output: {
+        summary: "ok",
+        needs_human: false,
+        needs_human_reason: "",
+        findings: [],
+        understanding: {
+          what_changes: "Swiss places get umlauts.",
+          reading_order: [{ file: "app/models/country.rb", why: "the spelling rules" }, { file: "", why: "dropped" }],
+          earlier_decisions: ["Reverses the comment in country.rb that leaves Swiss names alone."],
+          questions: ["Could French names change?", "Two", "Three is too many"],
+        },
+      },
+    };
+  };
+  const common = { packageText: "pkg", schema, cwd: process.cwd(), env: { ANTHROPIC_API_KEY: "x" }, policy, firstReview: true, promptsDir: require("node:path").join(__dirname, "..", "prompts"), runner, exists: () => true };
+  const step = await review.runStep({ name: "intent", harness: "claude", model: "m" }, common);
+  assert.ok(seen.schema.required.includes("understanding"));
+  assert.match(seen.prompt, /Help the reviewer understand the change/);
+  assert.equal(step.output.understanding.reading_order.length, 1);
+  assert.equal(step.output.understanding.questions.length, 2);
+  const hostile = review.normalizeUnderstanding({ what_changes: "Ping @dave <img>", reading_order: [{ file: "../x", why: "" }, { file: "a.rb)](https://evil)", why: "" }], earlier_decisions: [], questions: [] });
+  assert.equal(hostile.what_changes, "Ping @\u200bdave &lt;img>");
+  assert.deepEqual(hostile.reading_order, []);
+
+  const other = await review.runStep({ name: "correctness", harness: "claude", model: "m" }, common);
+  assert.ok(!seen.schema.required.includes("understanding"));
+  assert.doesNotMatch(seen.prompt, /Help the reviewer understand/);
+  assert.ok(other.output);
+
+  const comment = review.buildComment(
+    {
+      change: { head: "abc" },
+      verdict: "passed",
+      tier: 2,
+      reasons: ["Changes code without tests."],
+      findings: [],
+      blocking: [],
+      steps: [step],
+      human_review: true,
+      human_review_reasons: ["Medium risk: see why above."],
+      understanding: step.output.understanding,
+      author: { wanted: ["Why", "Decision", "Unsure about"], missing: ["Decision", "Unsure about"] },
+      cost_usd: 0.01,
+    },
+    { server: "https://github.com", repo: "o/r" },
+  );
+  assert.match(comment, /\*\*Medium risk\*\* · no findings\n\n### Understand this change\n\*\*What changes:\*\* Swiss places get umlauts\./);
+  assert.match(comment, /1\. \[`app\/models\/country.rb`\]\(https:\/\/github.com\/o\/r\/blob\/abc\/app\/models\/country.rb\): the spelling rules/);
+  assert.match(comment, /\*\*From the author:\*\* ✅ Why · ❌ Decision · ❌ Unsure about\. Please add \*\*Decision\*\* and \*\*Unsure about\*\* to the description/);
+  assert.deepEqual(review.parseDecision(comment).author_missing, ["Decision", "Unsure about"]);
+
+  // Nothing to say: no section at all.
+  const quiet = review.buildComment({ change: { head: "abc" }, verdict: "passed", tier: 0, reasons: [], findings: [], blocking: [], steps: [], author: { wanted: [], missing: [] } });
+  assert.doesNotMatch(quiet, /Understand this change/);
 });

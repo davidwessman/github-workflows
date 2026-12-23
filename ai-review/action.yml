@@ -57,6 +57,9 @@ outputs:
   tier:
     description: Risk tier, 0 (routine) to 3 (high risk).
     value: ${{ steps.review.outputs.tier }}
+  human_review:
+    description: '"true" when a person should review the PR (advisory).'
+    value: ${{ steps.review.outputs.human_review }}
 
 runs:
   using: composite

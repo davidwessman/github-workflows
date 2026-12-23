@@ -60,9 +60,10 @@ What it does on each push to a pull request:
    repository's instruction files (`AGENTS.md`, `CLAUDE.md`), the area rules
    for the touched paths, and each touched file's commits from the last 12
    months, counting fixes and reverts.
-2. Sets a risk tier in plain code: routine (only docs), small, needs a human
-   (over `max_lines`, or a file with many past fixes), or high risk (a path in
-   `high_risk`). A model can raise the tier, never lower it.
+2. Sets a risk level in plain code, shown in the comment as a label:
+   Routine (only docs), Low risk (small), Medium risk (over `max_lines`, a file
+   with many past fixes, or code without tests) or High risk (a path in
+   `high_risk`). A model can raise it, never lower it.
 3. Runs the review steps in parallel, each on its own harness and model. A
    step with `passes` runs again on the first review to find what the first
    pass missed.
@@ -85,6 +86,17 @@ files in their prompt, regular files only, so a symlink in a PR cannot pull
 in a file from outside the repository. Any secret value from the
 environment that turns up in a model's answer is replaced before the result
 is saved or posted.
+Claude Code runs with `--restricted`, so it loads no settings or hooks from
+the PR's `.claude/` folder and its file tools stay inside the checkout. Model
+text can't mention people or add raw HTML to a comment, and only the bot's
+own comments count as earlier reviews.
+
+The review runs on `pull_request`, never `pull_request_target`, so PRs from
+forks get no secrets and are skipped. A same-repository PR still runs the
+calling workflow from its own branch: protect `.github/` with CODEOWNERS and
+a required review if people who can push should not be able to change it,
+and pin this workflow to a commit SHA rather than `@main` in repositories you
+don't own.
 
 **Models.** Each step names a `harness` and a `model`, so a team can review
 with a model family it does not write code with. Harnesses:
@@ -143,7 +155,7 @@ jobs:
 
 Secrets: `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `OPENAI_API_KEY`,
 `MISTRAL_API_KEY`, `CHAT_API_KEY`, all optional. Outputs: `verdict` (`passed`, `changes_requested` or `incomplete`)
-and `tier` (0 to 3).
+and `tier`, the risk level as a number: 0 Routine, 1 Low, 2 Medium, 3 High.
 
 **Policy.** `.github/ai-review.json` in the calling repository; every key is
 optional and replaces the default in `ai-review/review.js`:
@@ -187,6 +199,48 @@ tokens and prices them from a list price in `review.js` (`mistral-large-4-0`
 for now). A step or fallback on another model sets its own price in USD per
 million tokens, `"price": { "input": 0.7, "output": 2.1 }`; without one, the
 comment shows tokens only. Codex reports neither.
+
+**Understand this change.** The comment opens with what a reviewer needs to
+understand the change before reading code. The work is split:
+
+- The author writes the parts only they can: **Why**, **Decision** and
+  **Unsure about**, in the PR description. Plain code checks they are there,
+  scaled by risk with `author_sections`: none for Routine, Why for Low risk,
+  all three for Medium and High risk. A section counts when it is a heading
+  or a bold label with text after it. Text inside `<!-- -->` doesn't count, so
+  a template's hints don't pass for an answer.
+- The intent step drafts what changes in the system, where to start reading,
+  the earlier decisions the change touches, and up to two questions when the
+  why or the decision is unclear. Set `"explains": true` on another step to
+  have it draft this instead.
+
+A PR template with those headings helps authors. The skidor repository has
+one in `.github/pull_request_template.md`. Missing sections don't block, and
+are kept in the hidden decision record as `author_missing`.
+
+**Human review (advisory).** Each review also decides whether a person
+needs to look at the PR. Plain rules set it, and the models can only add to
+it, never remove it. A person is needed when any of these is true:
+
+- The risk is Medium or High. That covers risky paths, size, hotspots, changes
+  to the review's own config, a model asking for a person, and code changed
+  without any test changed (`tests` in the policy lists what counts as a test).
+- A finding blocks.
+- A step failed, so the review is incomplete.
+
+The decision is shown in the comment, set as the `human_review` output, and
+recorded in a hidden `ai-review-decision` line in the comment. Nothing
+enforces it yet. To check it against what really happened, run the audit
+over merged PRs:
+
+```sh
+GITHUB_TOKEN=$(gh auth token) npx -p github:davidwessman/github-workflows ai-review-audit --repo owner/name --limit 50
+```
+
+It lists each PR with the decision and what people found afterwards (changes
+requested, review comments, commits after the AI review, a later revert or fix
+naming the PR), and counts the PRs it would have skipped that needed a
+person. Let low-risk PRs skip review only once that count stays at zero.
 
 **On a laptop.** The same review runs before pushing, uncommitted and
 untracked files included, with the `claude` and `codex` CLIs you are signed in

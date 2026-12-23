@@ -43,6 +43,15 @@ const DEFAULT_POLICY = {
   ],
   // A change that touches only these files is routine (tier 0).
   routine: ["**/*.md", "docs/**"],
+  // Test files. A change to other code that changes none of these needs a
+  // person, since nothing shows the new behavior was checked.
+  tests: ["test/**", "tests/**", "spec/**", "**/__tests__/**", "**/*.test.*", "**/*.spec.*", "**/*_test.*", "**/*_spec.*", "**/test_*.*"],
+  // Sections the author writes in the PR description, by risk level (Routine,
+  // Low, Medium, High). The bot can describe what a change does, but only the
+  // author can say why, what was decided and what they are unsure about, and
+  // writing it shows they understand the change. A section counts when it
+  // is a heading or a bold label ("## Why" or "**Why:**") with text after it.
+  author_sections: [[], ["Why"], ["Why", "Decision", "Unsure about"], ["Why", "Decision", "Unsure about"]],
   // Instruction files given to every step, when they exist.
   instructions: ["AGENTS.md", "CLAUDE.md"],
   // [{ paths: [glob], reason: "" }]: a change touching these needs a person.
@@ -63,6 +72,9 @@ const DEFAULT_POLICY = {
   // prefer a model family it does not write code with and still get a
   // review without that account.
   steps: [
+    // `explains` (on by default for intent) also drafts the "Understand
+    // this change" section: what changes, where to start reading, earlier
+    // decisions it touches, and questions for the author.
     { name: "intent", harness: "claude", model: "claude-sonnet-5-5" },
     {
       name: "correctness",
@@ -109,12 +121,9 @@ function chatConfig(choice) {
 }
 
 const SEVERITY_ORDER = { blocker: 0, major: 1, minor: 2 };
-const TIER_LABELS = [
-  "Tier 0: routine",
-  "Tier 1: small and low risk",
-  "Tier 2: needs a human review",
-  "Tier 3: high risk, needs a careful human review",
-];
+// What people read in the comment. The numbers stay in config and outputs.
+const RISK_LABELS = ["Routine", "Low risk", "Medium risk", "High risk"];
+const riskLabel = (tier) => RISK_LABELS[tier] ?? `Risk ${tier}`;
 
 // ---------------------------------------------------------------------------
 // Policy
@@ -273,6 +282,14 @@ function assessRisk({ files, policy, history, configFiles = [] }) {
   if (config.length > 0) {
     raise(2, `Changes the review's own configuration: ${config.map((file) => `\`${file.file}\``).join(", ")}.`);
   }
+  const tests = policy.tests || [];
+  const code = counted.filter(
+    (file) => file.added > 0 && !matchesAny(file.file, policy.routine) && !matchesAny(file.file, tests) && !configFiles.includes(file.file),
+  );
+  if (tests.length > 0 && code.length > 0 && !files.some((file) => matchesAny(file.file, tests))) {
+    const names = code.slice(0, 3).map((file) => `\`${file.file}\``).join(", ") + (code.length > 3 ? ` and ${code.length - 3} more` : "");
+    raise(2, `Changes code (${names}) without changing any test.`);
+  }
   for (const rule of policy.high_risk) {
     const touched = files.filter((file) => matchesAny(file.file, rule.paths));
     if (touched.length > 0) {
@@ -338,7 +355,58 @@ function decide({ risk, steps, policy }) {
   if (blocking.length > 0) verdict = "changes_requested";
   else if (ran.length === 0 || failed.length > 0) verdict = "incomplete";
 
-  return { verdict, tier, reasons, findings, blocking: blocking.map((finding) => finding.key), human_review: tier >= 2 };
+  // Whether a person needs to review the PR, and why. Plain rules set it, and
+  // the models can only add to it (needs_human raises the tier). Advisory for
+  // now: it is recorded with each review, so it can be compared later with
+  // what people found, but it does not block or allow a merge.
+  const humanReasons = [];
+  if (tier >= 2) humanReasons.push(`${riskLabel(tier)}: see why above.`);
+  if (blocking.length > 0) humanReasons.push("A finding blocks: a person should check the fix.");
+  if (verdict === "incomplete") humanReasons.push("A review step failed, so the review is incomplete.");
+
+  return {
+    verdict,
+    tier,
+    reasons,
+    findings,
+    blocking: blocking.map((finding) => finding.key),
+    human_review: humanReasons.length > 0,
+    human_review_reasons: humanReasons,
+  };
+}
+
+// Which of the sections the author should write are in the description.
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function authorSections(body, tier, policy) {
+  const wanted = (policy.author_sections || [])[tier] || [];
+  const text = String(body || "").replace(/<!--[\s\S]*?-->/g, "");
+  const lines = text.split("\n");
+  const label = (line) => {
+    const heading = line.match(/^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$/);
+    if (heading) return { name: heading[1].replace(/[*_:]/g, "").trim(), rest: "" };
+    const bold = line.match(/^\s*(?:[-*]\s+)?\*\*([^*]+?):?\*\*:?\s*(.*)$/);
+    if (bold) return { name: bold[1].replace(/:$/, "").trim(), rest: bold[2] };
+    return null;
+  };
+  const present = (name) => {
+    const pattern = new RegExp(`^${escapeRegExp(name)}\\b`, "i");
+    const start = lines.findIndex((line) => {
+      const found = label(line);
+      return found && pattern.test(found.name);
+    });
+    if (start === -1) return false;
+    if (label(lines[start]).rest.trim()) return true;
+    for (const line of lines.slice(start + 1)) {
+      if (label(line)) return false;
+      if (line.trim()) return true;
+    }
+    return false;
+  };
+  const missing = wanted.filter((name) => !present(name));
+  return { wanted, missing };
 }
 
 // ---------------------------------------------------------------------------
@@ -386,6 +454,75 @@ function buildPackage({ change, risk, history, instructions, rules, diff }) {
   return sections.filter(Boolean).join("\n\n");
 }
 
+const UNDERSTANDING_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["what_changes", "reading_order", "earlier_decisions", "questions"],
+  properties: {
+    what_changes: {
+      type: "string",
+      description:
+        "At most three plain sentences for a colleague who hasn't seen the code: how the system behaves differently after this change, for users and for other code. Not a list of edited files.",
+    },
+    reading_order: {
+      type: "array",
+      description: "Up to five changed files, in the order a reviewer should read them to understand the change, starting with the heart of it.",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["file", "why"],
+        properties: {
+          file: { type: "string", description: "Path relative to the repository root." },
+          why: { type: "string", description: "What to look at there, in at most 12 words." },
+        },
+      },
+    },
+    earlier_decisions: {
+      type: "array",
+      description:
+        "Earlier decisions this change keeps, changes or reverses, as one sentence each, naming where the decision is written (a comment, a doc, the instructions, a test). Only ones you can point to; empty when none.",
+      items: { type: "string" },
+    },
+    questions: {
+      type: "array",
+      description:
+        "Zero to two questions for the author, only when the description leaves the why, the decision or a risk unclear. Each answerable in a sentence or two.",
+      items: { type: "string" },
+    },
+  },
+};
+
+const UNDERSTANDING_NOTE = [
+  "## Help the reviewer understand the change",
+  "Besides your review, fill in `understanding`, which is shown at the top of the review so that a person can understand and maintain this change.",
+  "Describe behavior, not the diff. Don't restate the author's why or decision, and don't invent one: if the description doesn't say it, ask in `questions`.",
+  "List an earlier decision only when you can name where it is written.",
+].join("\n\n");
+
+function explainSchema(schema) {
+  return {
+    ...schema,
+    required: [...(schema.required || []), "understanding"],
+    properties: { ...(schema.properties || {}), understanding: UNDERSTANDING_SCHEMA },
+  };
+}
+
+function normalizeUnderstanding(value) {
+  if (!value || typeof value !== "object") return null;
+  const strings = (list, max) => (Array.isArray(list) ? list : []).map((item) => modelText(item).trim()).filter(Boolean).slice(0, max);
+  const understanding = {
+    what_changes: modelText(value.what_changes).trim(),
+    reading_order: (Array.isArray(value.reading_order) ? value.reading_order : [])
+      .map((item) => ({ file: modelPath(item?.file), why: modelText(item?.why).trim() }))
+      .filter((item) => item.file)
+      .slice(0, 5),
+    earlier_decisions: strings(value.earlier_decisions, 5),
+    questions: strings(value.questions, 2),
+  };
+  const empty = !understanding.what_changes && understanding.reading_order.length + understanding.earlier_decisions.length + understanding.questions.length === 0;
+  return empty ? null : understanding;
+}
+
 function outputInstructions(schema) {
   return [
     "## Your answer",
@@ -426,22 +563,38 @@ function extractJson(text) {
   throw new Error(`The model's answer was not JSON: ${text.slice(0, 200)}`);
 }
 
+// Model text goes into PR comments, and the PR it read can steer it. Keep it
+// from mentioning people or teams, from adding raw HTML (including the
+// comment's own <!-- ai-review --> markers), and from breaking out of the
+// links the comment builds around file paths.
+function modelText(value) {
+  return String(value || "")
+    .replace(/@(?=[A-Za-z0-9])/g, "@\u200b")
+    .replace(/<(?=[A-Za-z/!?])/g, "&lt;");
+}
+
+function modelPath(value) {
+  const file = String(value || "");
+  return /^[\w.@+\-/]+$/.test(file) && !file.split("/").includes("..") ? file : "";
+}
+
 function normalizeOutput(output) {
   const findings = Array.isArray(output?.findings) ? output.findings : [];
   return {
-    summary: String(output?.summary || ""),
+    summary: modelText(output?.summary),
     needs_human: Boolean(output?.needs_human),
-    needs_human_reason: String(output?.needs_human_reason || ""),
+    needs_human_reason: modelText(output?.needs_human_reason),
+    ...(output?.understanding ? { understanding: normalizeUnderstanding(output.understanding) } : {}),
     findings: findings
       .filter((finding) => finding && finding.title)
       .map((finding) => ({
-        file: String(finding.file || ""),
+        file: modelPath(finding.file),
         line: Number.isInteger(finding.line) && finding.line > 0 ? finding.line : null,
         severity: SEVERITY_ORDER[finding.severity] === undefined ? "minor" : finding.severity,
         confidence: Math.min(1, Math.max(0, Number(finding.confidence) || 0)),
-        title: String(finding.title),
-        explanation: String(finding.explanation || ""),
-        suggestion: String(finding.suggestion || ""),
+        title: modelText(finding.title),
+        explanation: modelText(finding.explanation),
+        suggestion: modelText(finding.suggestion),
       })),
   };
 }
@@ -584,6 +737,9 @@ async function runHarness(choice, { prompt, schema, cwd, timeoutMs, env: fullEnv
       "--no-session-persistence",
       // Only built-in tools: MCP servers in the repository could reach the network.
       "--strict-mcp-config",
+      // Loads no settings or hooks from the PR's .claude/ folder, and keeps
+      // the file tools inside the checkout (so not /proc or the home folder).
+      "--restricted",
     ];
     if (choice.model) args.push("--model", choice.model);
     if (budgetUsd) args.push("--max-budget-usd", String(budgetUsd));
@@ -653,6 +809,8 @@ async function runStep(step, { packageText, fileContext = "", chatKeys = [], sch
   }
 
   const passes = firstReview ? Math.max(1, step.passes || 1) : 1;
+  const explains = step.explains ?? (step.uses || step.name) === "intent";
+  const stepSchema = explains ? explainSchema(schema) : schema;
   // All passes of a step share one time budget, so the job timeout holds.
   const deadline = now() + (policy.step_timeout_minutes || 10) * 60000;
   const merged = { summary: "", needs_human: false, needs_human_reason: "", findings: [] };
@@ -676,10 +834,10 @@ async function runStep(step, { packageText, fileContext = "", chatKeys = [], sch
     for (let pass = 0; pass < passes; pass++) {
       const timeoutMs = deadline - now();
       if (timeoutMs < 60000) break;
-      const prompt = [template, packageText, chat ? fileContext : "", previousFindingsNote(merged.findings), outputInstructions(schema)]
+      const prompt = [template, packageText, chat ? fileContext : "", previousFindingsNote(merged.findings), explains ? UNDERSTANDING_NOTE : "", outputInstructions(stepSchema)]
         .filter(Boolean)
         .join("\n\n");
-      const result = await runner(choice, { prompt, schema, cwd, timeoutMs, env, chatKeys, budgetUsd: step.max_budget_usd });
+      const result = await runner(choice, { prompt, schema: stepSchema, cwd, timeoutMs, env, chatKeys, budgetUsd: step.max_budget_usd });
       const output = normalizeOutput(result.output);
       if (result.cost_usd != null) cost = (cost || 0) + result.cost_usd;
       if (result.tokens) {
@@ -691,6 +849,7 @@ async function runStep(step, { packageText, fileContext = "", chatKeys = [], sch
       const fresh = output.findings.filter((finding) => !known.has(findingKey(finding)));
       merged.findings.push(...fresh);
       merged.summary = merged.summary || output.summary;
+      if (output.understanding && !merged.understanding) merged.understanding = output.understanding;
       if (output.needs_human) {
         merged.needs_human = true;
         merged.needs_human_reason = merged.needs_human_reason || output.needs_human_reason;
@@ -849,6 +1008,7 @@ async function review({ cwd, policyFile, base, head, title, body, env = process.
   );
 
   const decision = decide({ risk, steps: results, policy });
+  const understanding = results.map((step) => step.output?.understanding).find(Boolean) || null;
   return {
     version: 1,
     created_at: new Date().toISOString(),
@@ -857,6 +1017,8 @@ async function review({ cwd, policyFile, base, head, title, body, env = process.
     history: history.filter((entry) => entry.fixes > 0),
     steps: results,
     ...decision,
+    understanding,
+    author: authorSections(change.body, decision.tier, policy),
     cost_usd: results.some((step) => step.cost_usd != null) ? results.reduce((sum, step) => sum + (step.cost_usd || 0), 0) : null,
     tokens: results.reduce(
       (sum, step) => (step.tokens ? { input: sum.input + (step.tokens.input || 0), output: sum.output + (step.tokens.output || 0) } : sum),
@@ -935,6 +1097,67 @@ function costSummary(result) {
   ].join("\n");
 }
 
+// A hidden, machine-readable copy of the decision, kept in the PR comment so
+// that `audit.js` can later compare it with what people found.
+const DECISION_MARKER = "ai-review-decision";
+
+function decisionRecord(result) {
+  const record = {
+    v: 1,
+    sha: result.change.head,
+    human_review: Boolean(result.human_review),
+    tier: result.tier,
+    verdict: result.verdict,
+    blocking: result.blocking.length,
+    findings: result.findings.length,
+    reasons: result.reasons,
+    author_missing: result.author?.missing || [],
+    cost_usd: result.cost_usd ?? null,
+  };
+  // "--" can't appear inside an HTML comment.
+  return `<!-- ${DECISION_MARKER} ${JSON.stringify(record).replace(/--/g, "\\u002d\\u002d")} -->`;
+}
+
+function parseDecision(body) {
+  const match = String(body || "").match(new RegExp(`<!-- ${DECISION_MARKER} (\\{.*\\}) -->`));
+  if (!match) return null;
+  try {
+    return JSON.parse(match[1]);
+  } catch {
+    return null;
+  }
+}
+
+// What a reviewer needs to understand the change before reading the code:
+// the bot's draft of what changes and where to start, and whether the author
+// wrote the parts only they can write.
+function understandSection(result, links = {}) {
+  const parts = [];
+  const draft = result.understanding;
+  if (draft?.what_changes) parts.push(`**What changes:** ${draft.what_changes}`);
+  if (draft?.reading_order?.length) {
+    parts.push(
+      "**Start reading here**\n" +
+        draft.reading_order.map((item, index) => `${index + 1}. ${findingLocation({ file: item.file, line: null }, { ...links, sha: result.change.head })}${item.why ? `: ${item.why}` : ""}`).join("\n"),
+    );
+  }
+  if (draft?.earlier_decisions?.length) parts.push("**Earlier decisions it touches**\n" + draft.earlier_decisions.map((item) => `- ${item}`).join("\n"));
+  if (draft?.questions?.length) parts.push("**Questions for the author**\n" + draft.questions.map((item) => `- ${item}`).join("\n"));
+
+  const author = result.author;
+  if (author?.wanted?.length) {
+    const marks = author.wanted.map((name) => `${author.missing.includes(name) ? "❌" : "✅"} ${name}`).join(" · ");
+    const ask =
+      author.missing.length > 0
+        ? ` Please add ${author.missing.map((name) => `**${name}**`).join(", ").replace(/, ([^,]*)$/, " and $1")} to the description, in your own words.`
+        : "";
+    parts.push(`**From the author:** ${marks}.${ask}`);
+  }
+  if (parts.length === 0) return null;
+  if (draft) parts.push("<sub>What changes, the reading order and the questions are drafted by the AI from the diff. The why, the decision and the doubts are the author's.</sub>");
+  return "### Understand this change\n" + parts.join("\n\n");
+}
+
 function buildComment(result, links = {}) {
   const sha = result.change.head;
   const blocking = new Set(result.blocking);
@@ -946,14 +1169,23 @@ function buildComment(result, links = {}) {
 
   const lines = [MARKER, `## AI review: ${headline(result)}`];
   lines.push(
-    [`**Tier ${result.tier}**`, shown.length > 0 ? `${shown.length} ${shown.length === 1 ? "finding" : "findings"} (${counts.join(", ")})` : "no findings"].join(" · "),
+    [`**${riskLabel(result.tier)}**`, shown.length > 0 ? `${shown.length} ${shown.length === 1 ? "finding" : "findings"} (${counts.join(", ")})` : "no findings"].join(" · "),
   );
   if (result.verdict === "changes_requested") lines.push("Fix the 🛑 findings, or reply to say why they are wrong.");
   if (result.verdict === "incomplete") lines.push("Some steps did not run. See the details at the bottom.");
 
+  const understand = understandSection(result, links);
+  if (understand) lines.push(understand);
+
   if (result.reasons.length > 0) {
-    lines.push(`**Why tier ${result.tier}**\n${result.reasons.map((reason) => `- ${reason}`).join("\n")}`);
+    lines.push(`**Why ${riskLabel(result.tier).toLowerCase()}**\n${result.reasons.map((reason) => `- ${reason}`).join("\n")}`);
   }
+
+  lines.push(
+    result.human_review
+      ? `**Human review: needed.** ${(result.human_review_reasons || []).join(" ")} <sub>(advisory)</sub>`
+      : "**Human review: not needed** once CI is green. <sub>(advisory: nothing enforces this yet)</sub>",
+  );
 
   if (shown.length > 0) {
     // Blocking first, then by severity; the details are folded away so the
@@ -1002,6 +1234,7 @@ function buildComment(result, links = {}) {
   if (links.runUrl) footer.push(`[run](${links.runUrl})`);
   footer.push(`total model cost ${formatCost(result.cost_usd ?? null, result.tokens)}`);
   lines.push(`<sub>${footer.join(" · ")}</sub>`);
+  lines.push(decisionRecord(result));
 
   let body = lines.join("\n\n");
   if (body.length > COMMENT_LIMIT) body = body.slice(0, COMMENT_LIMIT) + "\n\n_Cut short: see the run for the full result._";
@@ -1076,12 +1309,18 @@ async function ciReview({ cwd, eventPath, policyFile, outFile, firstReview, env 
   return result;
 }
 
+// A comment by a bot with the marker. People can quote the marker, and the
+// review must not treat their comments as its own.
+function isReviewComment(item) {
+  return item.user?.type === "Bot" && Boolean(item.body?.includes(MARKER));
+}
+
 async function isFirstReview({ github, context }) {
   const number = context.payload.pull_request?.number;
   if (!number) return true;
   const { owner, repo } = context.repo;
   const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: number, per_page: 100 });
-  return !comments.some((item) => item.body?.includes(MARKER));
+  return !comments.some(isReviewComment);
 }
 
 async function publish({ github, context, core, outFile, comment, failOnBlocking }) {
@@ -1100,12 +1339,13 @@ async function publish({ github, context, core, outFile, comment, failOnBlocking
   }
   core.setOutput("verdict", result.verdict);
   core.setOutput("tier", String(result.tier));
+  core.setOutput("human_review", String(Boolean(result.human_review)));
 
   const number = context.payload.pull_request?.number;
   if (comment && number) {
     try {
       const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: number, per_page: 100 });
-      const existing = comments.find((item) => item.body?.includes(MARKER));
+      const existing = comments.find(isReviewComment);
       if (existing) {
         await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
       } else {
@@ -1114,7 +1354,7 @@ async function publish({ github, context, core, outFile, comment, failOnBlocking
 
       const reviewComments = await github.paginate(github.rest.pulls.listReviewComments, { owner, repo, pull_number: number, per_page: 100 });
       const posted = new Set(
-        reviewComments.map((item) => item.body?.match(/<!-- ai-review:(\w+) -->/)?.[1]).filter(Boolean),
+        reviewComments.filter((item) => item.user?.type === "Bot").map((item) => item.body?.match(/<!-- ai-review:(\w+) -->/)?.[1]).filter(Boolean),
       );
       const inline = inlineComments(result, posted);
       if (inline.length > 0) {
@@ -1217,6 +1457,10 @@ if (require.main === module) {
 }
 
 module.exports = {
+  riskLabel,
+  authorSections,
+  explainSchema,
+  normalizeUnderstanding,
   DEFAULT_POLICY,
   assessRisk,
   buildComment,
@@ -1224,6 +1468,8 @@ module.exports = {
   buildPackage,
   chatConfig,
   costFromTokens,
+  decisionRecord,
+  parseDecision,
   costSummary,
   childEnv,
   ciReview,

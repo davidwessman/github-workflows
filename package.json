@@ -3,7 +3,8 @@
   "private": true,
   "description": "Shared GitHub Actions workflows. The ai-review command runs the pull request review on a laptop.",
   "bin": {
-    "ai-review": "ai-review/review.js"
+    "ai-review": "ai-review/review.js",
+    "ai-review-audit": "ai-review/audit.js"
   },
   "scripts": {
     "test": "node --test ci-results/test/*.test.js ai-review/test/*.test.js"
