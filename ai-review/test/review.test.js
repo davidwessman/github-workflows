@@ -729,13 +729,20 @@ test("dependency updates list the versions from the lock files and need no test"
 });
 
 test("a run that no model could reach says so, and tells Dependabot where the keys go", () => {
-  const steps = [{ name: "intent", skipped: "No credentials for claude or mistral." }, { name: "rules", skipped: "No credentials." }];
+  const steps = [
+    { name: "intent", skipped: "No credentials for claude or mistral.", keys: ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "MISTRAL_API_KEY"] },
+    { name: "rules", skipped: "No credentials.", keys: ["MISTRAL_API_KEY"] },
+  ];
   const decision = review.decide({ risk: { tier: 1, lines: 2, reasons: [] }, steps, policy });
   assert.equal(decision.no_keys, true);
   assert.deepEqual(decision.human_review_reasons, ["No model could run, so no AI review happened."]);
   const result = { ...decision, change: { head: "abc", author: { login: "dependabot[bot]", bot: true } }, steps, author: { wanted: [], missing: [], bot: "dependabot[bot]" } };
-  const comment = review.buildComment(result);
-  assert.match(comment, /## AI review: ⚠️ Not reviewed: no model keys reached this run/);
-  assert.match(comment, /Settings → Secrets and variables → Dependabot/);
+  const comment = review.buildComment(result, { server: "https://github.com", repo: "o/r" });
+  assert.match(comment, /## AI review: ⚠️ Not reviewed: no model API key\n\n\*\*Low risk\*\* · not reviewed/);
+  assert.match(comment, /\*\*No model looked at this pull request\.\*\*/);
+  assert.match(comment, /add `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN` or `MISTRAL_API_KEY` as a secret under \[Settings → Secrets and variables → Dependabot\]\(https:\/\/github.com\/o\/r\/settings\/secrets\/dependabot\)/);
+  const person = review.buildComment({ ...result, change: { head: "abc", author: { login: "dave", bot: false } } });
+  assert.match(person, /Settings → Secrets and variables → Actions, then re-run/);
+  assert.match(person, /under `secrets:`/);
   assert.doesNotMatch(comment, /From the author/);
 });

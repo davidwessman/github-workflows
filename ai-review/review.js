@@ -719,6 +719,15 @@ function harnessAvailable(harness, { env, local, exists = commandExists }) {
   return false;
 }
 
+// The secrets that would let a harness run, for the comment when none did.
+function keyNames(choice) {
+  const chat = chatConfig(choice);
+  if (chat) return chat.api_key_env ? [chat.api_key_env] : [];
+  if (choice.harness === "claude") return ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"];
+  if (choice.harness === "codex") return ["OPENAI_API_KEY"];
+  return [];
+}
+
 function pickHarness(step, options) {
   const own = { harness: step.harness, model: step.model, command: step.command, base_url: step.base_url, api_key_env: step.api_key_env };
   const choices = [own, ...(step.fallback || [])];
@@ -887,7 +896,8 @@ async function runStep(step, { packageText, fileContext = "", chatKeys = [], sch
   const choice = pickHarness(step, { env, local, exists });
   const label = { name: step.name };
   if (!choice) {
-    return { ...label, skipped: `No credentials for ${[step.harness, ...(step.fallback || []).map((f) => f.harness)].join(" or ")}.` };
+    const keys = [...new Set([step, ...(step.fallback || [])].flatMap(keyNames))];
+    return { ...label, skipped: `No credentials for ${[step.harness, ...(step.fallback || []).map((f) => f.harness)].join(" or ")}.`, keys };
   }
 
   const passes = firstReview ? Math.max(1, step.passes || 1) : 1;
@@ -1121,7 +1131,7 @@ async function review({ cwd, policyFile, base, head, title, body, author = null,
 // The first line of the comment: what the author has to do, in a few words.
 function headline(result) {
   if (result.verdict === "changes_requested") return "🛑 Changes requested";
-  if (result.no_keys) return "⚠️ Not reviewed: no model keys reached this run";
+  if (result.no_keys) return "⚠️ Not reviewed: no model API key";
   if (result.verdict === "incomplete") return "⚠️ Incomplete review";
   if (result.human_review) return "👀 No blockers, needs a human review";
   return "✅ No blockers";
@@ -1246,6 +1256,23 @@ function understandSection(result, links = {}) {
   return "### Understand this change\n" + parts.join("\n\n");
 }
 
+// What to do when no step had a key: which secrets, and where they go.
+function noKeysHelp(result, links = {}) {
+  const keys = [...new Set(result.steps.flatMap((step) => step.keys || []))];
+  const dependabot = /^dependabot/i.test(result.change.author?.login || "");
+  const kind = dependabot ? "dependabot" : "actions";
+  const where = `Settings → Secrets and variables → ${dependabot ? "Dependabot" : "Actions"}`;
+  const place = links.server && links.repo ? `[${where}](${links.server}/${links.repo}/settings/secrets/${kind})` : where;
+  const names = keys.length > 0 ? keys.map((key) => `\`${key}\``).join(", ").replace(/, ([^,]*)$/, " or $1") : "a model API key";
+  return [
+    `**No model looked at this pull request.** None of the API keys the review steps use reached this run, so this comment says nothing about whether the change is safe.`,
+    `**To fix:** add ${names} as a secret under ${place}, then re-run this job.` +
+      (dependabot
+        ? " Pull requests opened by Dependabot get only Dependabot secrets, not the repository's Actions secrets."
+        : " The calling workflow must also pass it to the review under `secrets:`. Pull requests from forks never get secrets."),
+  ].join("\n\n");
+}
+
 function buildComment(result, links = {}) {
   const sha = result.change.head;
   const blocking = new Set(result.blocking);
@@ -1257,15 +1284,11 @@ function buildComment(result, links = {}) {
 
   const lines = [MARKER, `## AI review: ${headline(result)}`];
   lines.push(
-    [`**${riskLabel(result.tier)}**`, shown.length > 0 ? `${shown.length} ${shown.length === 1 ? "finding" : "findings"} (${counts.join(", ")})` : "no findings"].join(" · "),
+    [`**${riskLabel(result.tier)}**`, shown.length > 0 ? `${shown.length} ${shown.length === 1 ? "finding" : "findings"} (${counts.join(", ")})` : result.no_keys ? "not reviewed" : "no findings"].join(" · "),
   );
   if (result.verdict === "changes_requested") lines.push("Fix the 🛑 findings, or reply to say why they are wrong.");
   if (result.no_keys) {
-    lines.push(
-      /^dependabot/i.test(result.change.author?.login || "")
-        ? "Dependabot's pull requests get only Dependabot secrets. Add the model keys under Settings → Secrets and variables → Dependabot as well."
-        : "None of the model keys reached this run. Pull requests from forks get no secrets.",
-    );
+    lines.push(noKeysHelp(result, links));
   } else if (result.verdict === "incomplete") lines.push("Some steps did not run. See the details at the bottom.");
 
   const understand = understandSection(result, links);
