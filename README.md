@@ -218,6 +218,18 @@ A PR template with those headings helps authors. The skidor repository has
 one in `.github/pull_request_template.md`. Missing sections don't block, and
 are kept in the hidden decision record as `author_missing`.
 
+**Dependency updates.** A PR that changes only dependency manifests
+(`manifests` in the policy, such as `package.json` and `Gemfile`) and lock
+files is a dependency update. It needs no test of its own, and the review
+reads the lock files (Gemfile.lock and package-lock.json) to list the
+versions that moved, direct ones first, both in the comment and for the
+models, so they don't have to guess. A PR opened by a bot isn't asked for
+Why, Decision or Unsure about, and gets no questions.
+
+Dependabot's pull requests get only Dependabot secrets, not the repository's
+Actions secrets. Add the model keys under Settings → Secrets and variables →
+Dependabot too, or the comment says that no model could run.
+
 **Human review (advisory).** Each review also decides whether a person
 needs to look at the PR. Plain rules set it, and the models can only add to
 it, never remove it. A person is needed when any of these is true:

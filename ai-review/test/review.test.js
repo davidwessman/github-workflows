@@ -677,3 +677,65 @@ test("an explaining step gets the understanding schema and its draft reaches the
   const quiet = review.buildComment({ change: { head: "abc" }, verdict: "passed", tier: 0, reasons: [], findings: [], blocking: [], steps: [], author: { wanted: [], missing: [] } });
   assert.doesNotMatch(quiet, /Understand this change/);
 });
+
+test("dependency updates list the versions from the lock files and need no test", () => {
+  const diff = [
+    "diff --git a/Gemfile.lock b/Gemfile.lock",
+    "--- a/Gemfile.lock",
+    "+++ b/Gemfile.lock",
+    "@@ -1,4 +1,4 @@",
+    "-    debug (1.12.0)",
+    "+    debug (1.13.0)",
+    "       irb (~> 1.10)",
+    "-    rdoc (8.1.0)",
+    "+    rdoc (8.2.0)",
+    "diff --git a/package.json b/package.json",
+    "--- a/package.json",
+    "+++ b/package.json",
+    '-    "vue-tsc": "^3.4.3"',
+    '+    "vue-tsc": "^3.4.4"',
+    "diff --git a/package-lock.json b/package-lock.json",
+    "--- a/package-lock.json",
+    "+++ b/package-lock.json",
+    '     "node_modules/@volar/source-map": {',
+    '-      "version": "2.4.34",',
+    '+      "version": "2.4.35",',
+    '     "node_modules/vue-tsc": {',
+    '-      "version": "3.4.3",',
+    '+      "version": "3.4.4",',
+    "",
+  ].join("\n");
+  const moves = review.lockChanges(diff, policy, "Bump debug from 1.12.0 to 1.13.0");
+  assert.deepEqual(
+    moves.map((entry) => [entry.name, entry.from, entry.to, entry.direct]),
+    [
+      ["debug", "1.12.0", "1.13.0", true],
+      ["vue-tsc", "3.4.3", "3.4.4", true],
+      ["rdoc", "8.1.0", "8.2.0", false],
+      ["@volar/source-map", "2.4.34", "2.4.35", false],
+    ],
+  );
+
+  const files = [{ file: "package.json", added: 1, deleted: 1 }, { file: "package-lock.json", added: 27, deleted: 26 }];
+  const risk = review.assessRisk({ files, policy, history: [], dependencies: moves });
+  assert.equal(risk.tier, 1);
+  assert.equal(risk.dependency_update, true);
+  assert.deepEqual(risk.reasons, ["Dependency update: debug 1.12.0 → 1.13.0, vue-tsc 3.4.3 → 3.4.4, and 2 indirect packages."]);
+
+  // A manifest changed together with code is not a dependency update.
+  const mixed = review.assessRisk({ files: [...files, { file: "app/a.rb", added: 2, deleted: 0 }], policy, history: [], dependencies: moves });
+  assert.equal(mixed.dependency_update, false);
+  assert.match(mixed.reasons.join(" "), /Changes code \(`app\/a.rb`\) without/);
+});
+
+test("a run that no model could reach says so, and tells Dependabot where the keys go", () => {
+  const steps = [{ name: "intent", skipped: "No credentials for claude or mistral." }, { name: "rules", skipped: "No credentials." }];
+  const decision = review.decide({ risk: { tier: 1, lines: 2, reasons: [] }, steps, policy });
+  assert.equal(decision.no_keys, true);
+  assert.deepEqual(decision.human_review_reasons, ["No model could run, so no AI review happened."]);
+  const result = { ...decision, change: { head: "abc", author: { login: "dependabot[bot]", bot: true } }, steps, author: { wanted: [], missing: [], bot: "dependabot[bot]" } };
+  const comment = review.buildComment(result);
+  assert.match(comment, /## AI review: ⚠️ Not reviewed: no model keys reached this run/);
+  assert.match(comment, /Settings → Secrets and variables → Dependabot/);
+  assert.doesNotMatch(comment, /From the author/);
+});
