@@ -37,7 +37,7 @@ jobs:
       - name: Create Rudolf token
         id: rudolf
         if: env.RUDOLF_APP_ID != '' && env.RUDOLF_PRIVATE_KEY != ''
-        uses: actions/create-github-app-token@v3.4.0
+        uses: actions/create-github-app-token@v3.5.0
         with:
           app-id: ${{ secrets.RUDOLF_APP_ID }}
           private-key: ${{ secrets.RUDOLF_PRIVATE_KEY }}
