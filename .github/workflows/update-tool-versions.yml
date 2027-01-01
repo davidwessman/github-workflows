@@ -310,7 +310,7 @@ jobs:
 
       - name: Create Pull Request
         if: steps.changes.outputs.changed == 'true'
-        uses: peter-evans/create-pull-request@v8.1.4
+        uses: peter-evans/create-pull-request@v8.1.5
         with:
           commit-message: ${{ steps.pr_title.outputs.title }}
           title: ${{ steps.pr_title.outputs.title }}
